@@ -5,7 +5,7 @@ Copyright © 2026 向阳乔木。Sip 自有代码按 [AGPL-3.0-only](LICENSE) �
 ## 搜书数据
 
 - [Unicode 17.0 Unihan](https://www.unicode.org/Public/17.0.0/ucd/Unihan.zip) 提供简繁字形和普通话读音。见 [Unicode License v3](licenses/unicode-v3.txt)。运行 `python3 scripts/pack-book-search.py Unihan.zip` 重建字表。
-- [Project Gutenberg 官方书目](https://www.gutenberg.org/ebooks/offline_catalogs) 由用户按需获取。Sip 不随包分发该目录或其中的电子书。各书许可及使用地区限制以[原站说明](https://www.gutenberg.org/policy/license.html)为准。
+- [Project Gutenberg 官方书目](https://www.gutenberg.org/ebooks/offline_catalogs) 的完整索引由用户按需下载并在本机生成。精选 500 仅随包附带目录元数据、分类和中文别名。原站标记为美国公版。运行 `python3 scripts/verify-gutenberg.py rdf-files.tar.bz2` 可用[官方 RDF 归档](https://www.gutenberg.org/cache/epub/feeds/rdf-files.tar.bz2)核对版本。封面由 Sip 在本机绘制。各书许可及使用地区限制以[原站说明](https://www.gutenberg.org/policy/license.html)为准。
 
 ## 应用与阅读引擎
 

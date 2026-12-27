@@ -1,6 +1,7 @@
 # scripts/
 > L2 | Parent: ../AGENTS.md
 
+verify-gutenberg.py: 用官方 RDF 归档检查五百个书号、标题、语种、许可标记和 EPUB 元数据。
 pack-book-search.py: 校验 Unicode 17.0 Unihan.zip 并重建简繁拼音表。
 perf-baseline.sh: 用合成数据复核查询计划，按需写入基准报告。
 prepare.sh: 构建前对齐 NSH 依赖。核验内嵌 SubCast 与压缩词典资产，缺少书目时生成示例。核验资产清单和可重建的示例。

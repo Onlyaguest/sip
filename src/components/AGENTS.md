@@ -92,7 +92,8 @@ AmbientRecallCards.tsx: 返回按钮隐藏长篇名。主动记忆闪电（`Ambi
 BriefingQuickSection.tsx: 卡片和目录共用多看、减少推荐操作。写入期间锁定同一条反馈。按来源组合速览卡片与目录。只看未读时提供返回全部。
 hackerBooks.ts: 缓存规范书名。调用方传入匹配函数。书架和命令面板共享书目、质量排序与书名作者索引。搜索可命中无评分图书。
 BookSearchState.tsx: 每个在线书源独立记录检索版本。按等待、空结果、失败显示下一步。
-DiscoverBooksPanel.tsx: 用户主动下载或更新古腾堡离线书目。多源共用别名。默认搜索精选书单和公版书库。乔木书库与自定义网络书源均由 Labs 实验开关控制。
+GutenbergShelf.tsx: 公版书库按语言和分类浏览。每页十二本。复用 ShelfJacket 与父级下载动作。
+DiscoverBooksPanel.tsx: 精选和搜索共用入架状态。用户主动下载或更新古腾堡离线书目。多源共用别名。默认搜索精选书单和公版书库。乔木书库与自定义网络书源均由 Labs 实验开关控制。
 CalibreKindleModals.tsx: 本机多词命中按编号去重。用 metadata.db 说明 Calibre 根目录。导入和推送统一使用 SipDialog。Global desktop power-tool modals for native Rust Calibre `metadata.db` import and Kindle/KOReader wireless delivery + bidirectional progress & annotation sync (SSH `.sdr`, USB, and `My Clippings.txt`).
 SettingsBooksPanel.tsx: 书库位置显示跨平台路径提示。Standalone Settings › 书库与同步 panel with segmented sub-tabs (本地书库与云同步 / 微信读书), WebDAV cloud sync, WatchFolders auto-ingestion, copy/link storage mode, custom library folder, starter books restore, custom fonts, Calibre, and Kindle/KOReader sync.
 TranscriptionControls.tsx: 首次和重新识别共用引擎与语言选择。按任务阶段提供暂停、继续和停止。

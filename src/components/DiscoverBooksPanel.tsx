@@ -1,9 +1,11 @@
 /**
- * [INPUT]: 公版书目按需安装。bookSearch 共享简繁别名与按需补搜。BookSearchState 按书源隔离查询与反馈。depends on nsh primitives (Clipboard, Image, openUrl, Scroll, computed, effect, signal, Text, View, InputRef), Input from "nsh/base", sipApi, appStore, bookStore, hackerBooks, labs (isQiaomuEbookEnabled), DiscoverNetSourcesTab, Icons, SipButton, SipSpinner
+ * [INPUT]: GutenbergShelf 提供本机分类书城。公版书目按需安装。bookSearch 共享简繁别名与按需补搜。BookSearchState 按书源隔离查询与反馈。depends on nsh primitives (Clipboard, Image, openUrl, Scroll, computed, effect, signal, Text, View, InputRef), Input from "nsh/base", sipApi, appStore, bookStore, hackerBooks, labs (isQiaomuEbookEnabled), DiscoverNetSourcesTab, Icons, SipButton, SipSpinner
  * [OUTPUT]: exports DiscoverBooksPanel — search-first unified book discovery panel with hero search bar, clipboard book-source import banner, scoped multi-source search results (user-added Legado network sources, Project Gutenberg public-domain EPUBs, Hacker Books rankings/HN reviews, and Labs-gated Qiaomu Ebook Library), and clean browse tabs
  * [POS]: 书架内的「发现好书」与全局发现页共用书源和搜索。详情在书目下展开。导航由宿主提供。BookSourceManagerModal 由 SipShell 统一挂载。
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
+import { GutenbergShelf } from "./GutenbergShelf";
+import { gutenbergOnShelf } from "../utils/gutenbergShelf";
 import { t } from "../utils/i18n";
 import { bookTerms, createAliasLookup, searchVariants } from "../utils/bookSearch";
 import { cleanup, Clipboard, computed, effect, Image, openUrl, Scroll, signal, Text, View, type InputRef } from "nsh";
@@ -11,6 +13,7 @@ import { Input } from "nsh/base";
 import { sipApi } from "../api/client";
 import { notify, pendingDiscoverBookQuery } from "../store/appStore";
 import {
+  books,
   bookPlugins,
   bookPluginsLoaded,
   bookServer,
@@ -77,17 +80,6 @@ interface HbDetail {
 
 type SearchScope = "all" | "net" | "gutenberg" | "hackerbooks" | "qiaomu";
 type NetPhase = "idle" | "pending" | "done" | "failed";
-
-const CLASSIC_CHIPS = [
-  "红楼梦",
-  "三国演义",
-  "Meditations",
-  "Pride and Prejudice",
-  "The Art of War",
-  "Sherlock Holmes",
-  "Frankenstein",
-  "Alice in Wonderland",
-] as const;
 
 const LEGAL_PUBLIC_CATALOGS = [
   ["Standard Ebooks", "https://standardebooks.org/ebooks"],
@@ -248,7 +240,7 @@ export function DiscoverBooksPanel() {
   );
 
   const gutDownloadingId = signal<string | null>(null);
-  const gutImportedMap = signal<Record<string, string>>({});
+  const gutImportedMap = computed(() => gutenbergOnShelf(books()));
 
   // ── 3. Network Book Sources (Legado) State ─────────────────────────────────
   const netPhase = signal<NetPhase>("idle");
@@ -686,6 +678,7 @@ export function DiscoverBooksPanel() {
   });
 
   const heroPlaceholder = () =>
+    sourceTab() === "gutenberg" && !searchSubmitted() ? t("gutenbergShelf.hint") :
     !netSourcesVisible()
       ? "搜书名或作者（公版书库与精选书单）…"
       : bookSourceSummary().total > 0
@@ -719,16 +712,15 @@ export function DiscoverBooksPanel() {
     }
   }
 
-  async function downloadGutenberg(item: GutenbergResult) {
+  async function downloadGutenberg(item: Pick<GutenbergResult, "id" | "title" | "author">) {
     if (gutDownloadingId()) return;
     gutDownloadingId.set(item.id);
     try {
       const res = await sipApi.gutenbergDownload(item.id, item.title, item.author);
-      gutImportedMap.update((m) => ({ ...m, [item.id]: res.book.id }));
       await reloadBooks();
-      notify(`已下载并加入书架：《${res.book.title}》`);
+      notify(t("gutenbergShelf.added", { title: res.book.title }));
     } catch (e) {
-      notify(`下载失败：${String(e)}`, "error");
+      notify(t("gutenbergShelf.failed", { error: String(e) }), "error");
     } finally {
       gutDownloadingId.set(null);
     }
@@ -1021,7 +1013,7 @@ export function DiscoverBooksPanel() {
         <View class="rounded-2xl border border-border overflow-hidden bg-card">
           <Each of={gut.results()}>
             {(item) => {
-              const importedBookId = () => gutImportedMap()[item().id];
+              const importedBookId = () => gutImportedMap().get(item().id);
               const busy = () => gutDownloadingId() === item().id;
               return (
                 <View class="flex-row items-center gap-3.5 px-4 py-3 border-b border-border hover:bg-accent">
@@ -1650,7 +1642,7 @@ export function DiscoverBooksPanel() {
                         },
                       ]
                     : []),
-                  { id: "gutenberg" as const, label: "公版书库", badge: () => "" },
+                  { id: "gutenberg" as const, label: t("gutenbergShelf.tab"), badge: () => "500" },
                   ...(qiaomuVisible()
                     ? [{ id: "qiaomu" as const, label: "乔木书库", badge: () => "" }]
                     : []),
@@ -1839,41 +1831,14 @@ export function DiscoverBooksPanel() {
           {/* ── BROWSE 3: 公版书库 (Project Gutenberg) ─────────────────────── */}
           <If when={sourceTab() === "gutenberg"}>
             <View class="gap-4">
-              <View class="rounded-2xl border border-border bg-secondary/40 p-6 gap-4">
-                <View class="gap-1">
-                  <Text class="text-[14.5px] font-semibold text-foreground">
-                    免费公版电子书 · Project Gutenberg
-                  </Text>
-                  <Text class="text-[12.5px] leading-[19px] text-muted-foreground">
-                    {t("bookSearch.catalog")}
-                  </Text>
-                  {renderIndex()}
-                </View>
-
-                <View class="gap-2">
-                  <Text class="text-[11.5px] font-medium text-muted-foreground">
-                    点击快速搜索经典
-                  </Text>
-                  <View class="flex-row flex-wrap gap-2">
-                    {CLASSIC_CHIPS.map((title) => (
-                      <View
-                        onPress={() => {
-                          setQuery(title);
-                          runUnifiedSearch("gutenberg");
-                        }}
-                        role="button"
-                        style={{ cursor: "pointer" }}
-                        class="rounded-full border border-border bg-card px-3 py-1 hover:bg-accent active:opacity-75"
-                      >
-                        <Text class="text-[12px] text-foreground">{title}</Text>
-                      </View>
-                    ))}
-                  </View>
-                </View>
-
+              {renderIndex()}
+              <GutenbergShelf query={sharedQuery} clear={clearSearchAndBrowse}
+                imported={id => gutImportedMap().get(id)} busy={gutDownloadingId}
+                download={downloadGutenberg} read={id => void openBookReader(id)} />
+              <View class="gap-3">
                 <View class="gap-2 pt-1 border-t border-border/70">
                   <Text class="text-[11.5px] font-medium text-muted-foreground">
-                    其他开放公版目录
+                    {t("gutenbergShelf.more")}
                   </Text>
                   <View class="flex-row flex-wrap gap-2">
                     {LEGAL_PUBLIC_CATALOGS.map(([name, url]) => (

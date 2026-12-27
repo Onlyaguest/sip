@@ -6,6 +6,7 @@ pinterest 提供画板筛选、图库、登录和搜索操作。
 recall 和 imageAction 提供记忆、检索和图片操作文案。
 iconShelf 提供六款图标、挑战条件和解锁提示。
 media 提供桌面字幕的播放、调色、倍速和关闭提示。
+gutenbergShelf 提供书城分类、筛选和下载文案。
 bookSearch 和 release059 提供书目下载、检索、语言与更新说明。
 release058 说明 X 帖子、媒体保留与来源核对。
 release057 说明 Safari、播客桌面字幕、可选来源、长回复追平、对读回跳、交互修复、Mac 命令行与 MCP。
