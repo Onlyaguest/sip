@@ -1,9 +1,10 @@
 /**
- * [INPUT]: 微信读书状态、单书策略、密钥与同步接口、SipButton。
+ * [INPUT]: 微信读书快照只在本机搜索。微信读书状态、单书策略、密钥与同步接口、SipButton。
  * [OUTPUT]: WeReadSettings 同时用于全局设置和书架弹窗。setBookMode 供右键菜单复用。
  * [POS]: 书单保留隐藏项供恢复。只改 Sip 本地策略，不修改云端书架。
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
+import { bookKey, bookMatcher } from "../utils/bookSearch";
 import { computed, List, signal, Text, View } from "nsh";
 import { Input } from "nsh/base";
 import { sipApi } from "../api/client";
@@ -48,9 +49,10 @@ export function WeReadSettings(){
   const st=weReadStatus;
   const mode=(id:string)=>st()?.bookModes?.[id]||"active";
   const list=computed(()=>{
-    const q=query().trim().toLowerCase();
+    const q=query().trim();
+    const matches=bookMatcher(q);
     return (st()?.books||[]).filter(b=>(filter()==="all"||mode(b.bookId)===filter()||
-      (filter()==="local" && b.localBookId))&&(!q||(b.title+" "+b.author).toLowerCase().includes(q)));
+      (filter()==="local" && b.localBookId))&&(!q||matches(bookKey(b.title+" "+b.author))));
   });
   async function save(){
     if(saving()||!key().trim())return;

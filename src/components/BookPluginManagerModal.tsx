@@ -1,9 +1,10 @@
 /**
- * [INPUT]: bookStore (bookPlugins, opdsCatalogs, pluginManagerOpen, pendingPluginManifestUrl, reloadBookPlugins, shelfDiscoverOpen), sipApi, Picker, Clipboard, openUrl, SipDialog, SipButton, Icons
+ * [INPUT]: 古腾堡已内置，不重复添加网络预设。bookStore (bookPlugins, opdsCatalogs, pluginManagerOpen, pendingPluginManifestUrl, reloadBookPlugins, shelfDiscoverOpen), sipApi, Picker, Clipboard, openUrl, SipDialog, SipButton, Icons
  * [OUTPUT]: exports BookPluginManagerModal — 3-tab neutral external book provider plugin installer (sip-book-plugin/v1 with 3-step onboarding, AI prompt & JSON template copy, SHA-256 consent card), OPDS 1.2 catalog manager with real verified presets & inline test/toggle, and built-in offline developer guide
  * [POS]: Modal dialog launched from Discover Books or Bookshelf import menu; ships with zero third-party rules or bundled binaries
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
+import { t } from "../utils/i18n";
 import { Clipboard, effect, openUrl, Picker, Scroll, signal, Text, View } from "nsh";
 import { Input } from "nsh/base";
 import { sipApi } from "../api/client";
@@ -105,14 +106,6 @@ interface OpdsPreset {
 }
 
 const OPDS_PRESETS: readonly OpdsPreset[] = [
-  {
-    id: "gutenberg",
-    label: "Project Gutenberg",
-    tag: "免费公版",
-    name: "Project Gutenberg",
-    url: "https://www.gutenberg.org/ebooks/search.opds/",
-    hint: "免费免登录的英文公版书库，填入后可直接点「测试」或「保存」立即可用。",
-  },
   {
     id: "standardebooks",
     label: "Standard Ebooks",
@@ -948,18 +941,12 @@ export function BookPluginManagerModal() {
               </Text>
               <View class="flex-row flex-wrap gap-2">
                 {OPDS_PRESETS.map((preset) => {
-                  const isFreePublic = preset.id === "gutenberg";
-                  const added = () => isOpdsSaved(preset.url);
                   return (
                     <View
                       role="button"
                       onPress={() => {
-                        if (isFreePublic && !added()) {
-                          void quickAddOpds(preset.name, preset.url);
-                        } else if (!isFreePublic) {
-                          applyOpdsPreset(preset);
-                          showCustomOpdsForm.set(true);
-                        }
+                        applyOpdsPreset(preset);
+                        showCustomOpdsForm.set(true);
                       }}
                       style={{ cursor: "pointer", width: "31.8%", minWidth: 190 }}
                       class="rounded-xl border border-border bg-card p-2.5 gap-1 hover:bg-accent active:opacity-75"
@@ -970,12 +957,12 @@ export function BookPluginManagerModal() {
                         </Text>
                         <View class="rounded bg-muted px-1.5 py-0.5" style={{ flexShrink: 0 }}>
                           <Text class="text-[10px] text-muted-foreground">
-                            {isFreePublic ? (added() ? "✓ 已添加" : "一键添加") : preset.tag}
+                            {preset.tag}
                           </Text>
                         </View>
                       </View>
                       <Text class="text-[10.5px] text-muted-foreground line-clamp-1">
-                        {isFreePublic ? "免登录英文公版书，点击即用" : preset.url}
+                        {preset.url}
                       </Text>
                     </View>
                   );
@@ -1060,7 +1047,7 @@ export function BookPluginManagerModal() {
 
             <If when={opdsCatalogs().length === 0}>
               <Text class="text-[12px] text-muted-foreground text-center py-3">
-                暂未添加自定义 OPDS 书库。可以先点击上方「Project Gutenberg」体验。
+                {t("bookSearch.builtin")}
               </Text>
             </If>
 

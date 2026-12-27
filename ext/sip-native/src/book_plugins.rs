@@ -1,5 +1,5 @@
 /**
- * [INPUT]: depends on state::SipState, book_db, book_import, desktop_process, reqwest, flate2, tar, zip, roxmltree, sha2, serde_json
+ * [INPUT]: book_search 提供带联系方式的客户端标识。depends on state::SipState, book_db, book_import, desktop_process, reqwest, flate2, tar, zip, roxmltree, sha2, serde_json
  * [OUTPUT]: exports neutral OPDS 1.2 catalog client & generic CLI-JSON book provider plugin engine (sip-book-plugin/v1)
  * [POS]: Neutral external book source & plugin subsystem; ships with zero third-party rules or bundled binaries
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
@@ -439,7 +439,7 @@ fn resolve_asset_pattern(pattern: &str, tag: &str) -> String {
 
 fn http_client(timeout_secs: u64) -> Result<Client> {
     Client::builder()
-        .user_agent("Sip-Book-Client/1.0")
+        .user_agent(crate::book_search::user_agent())
         .timeout(Duration::from_secs(timeout_secs))
         .build()
         .map_err(|e| anyhow!("构建网络客户端失败：{e}"))

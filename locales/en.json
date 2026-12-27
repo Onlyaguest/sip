@@ -177,6 +177,24 @@
     "story_straw": "Three flavors, one perfect blend. Take a sip?",
     "story_blocks": "Seven pieces light up the S at night."
   },
+  "bookSearch": {
+    "also": "Other search terms",
+    "chinese": "Chinese",
+    "english": "English",
+    "catalog": "Search online now. Check local copyright rules before downloading an EPUB.",
+    "builtin": "Gutenberg is built in. Search the public domain catalog directly.",
+    "size": "Online search · Optional catalog download of about 21 MB, no books included",
+    "ready": "Offline catalog · %{n} books",
+    "install": "Download catalog",
+    "update": "Update catalog",
+    "building": "Downloading and indexing…",
+    "failed": "Could not update the catalog. Check your connection and disk space and try again."
+  },
+  "release059": {
+    "names": "Find books by simplified or traditional Chinese, author pinyin and common English or Chinese names.",
+    "catalog": "Download the Gutenberg catalog on demand to search offline and see each edition’s language.",
+    "aliases": "When a book search has no matches, a connected DeepSeek Flash account can suggest alternate titles."
+  },
   "release058": {
     "safari": "Fixed a “no readable content” error when clipping some X posts with the Safari extension included in Sip for Mac. Reload open posts after updating.",
     "media": "X clips preserve paragraph breaks, photos and video thumbnails. The first line of the post becomes the title.",

@@ -1,6 +1,7 @@
 # licenses/
 > L2 | Parent: ../AGENTS.md
 
+unicode-v3.txt: Unihan 简繁映射和拼音表的 Unicode 许可。
 blogs-MIT.txt: 独立博客目录许可。
 book-engine.txt: 阅读页面和 Kindle 转换的 JS 依赖许可。
 elton-reader-MIT.txt: 阅读器上游声明。
