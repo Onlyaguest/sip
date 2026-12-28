@@ -1,6 +1,6 @@
 /**
  * [INPUT]: depends on webdav_client::WebDavClient, book_db::{BookDb, BookItem, BookBookmark, BookChatSession, sha256_bytes, supported_book_format}, rss_db::{RssDb, HighlightItem}, state::SipState, chrono, serde_json
- * [OUTPUT]: 发现已有私人目录。切换目标时重置设备摘要与新增授权。书页按设备交换。换目录撤销授权。播客听读随云盘同步，换目录清除授权。exports WebDavConfig, WebDavStatus, WebDavSyncReport, webdav_get_status, webdav_get_status_with_detect, webdav_save_config, webdav_test_connection, webdav_sync_now, ensure_book_downloaded, and core merge/sync engine
+ * [OUTPUT]: 合并时保留等待网络期间的本机改动。发现已有私人目录。切换目标时重置设备摘要与新增授权。书页按设备交换。换目录撤销授权。播客听读随云盘同步，换目录清除授权。exports WebDavConfig, WebDavStatus, WebDavSyncReport, webdav_get_status, webdav_get_status_with_detect, webdav_save_config, webdav_test_connection, webdav_sync_now, ensure_book_downloaded, and core merge/sync engine
  * [POS]: 换目录时撤销快捷提示词授权。启用时单独检查移动端副本。Bidirectional WebDAV book library synchronization engine syncing books, covers, progress, bookmarks, highlights, AI chats, and drafts with zero-conflict semantic merging and on-demand cloud downloads
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -1385,7 +1385,7 @@ async fn run_books_sync_phase(
             }
 
             // Apply merged state locally
-            let local_changed = apply_merged_state_locally(state, &mut local, &merged, local_cover_path)?;
+            let local_changed = apply_merged_state_locally(state, &mut local, &merged, local_cover_path, Some(&local_state))?;
             if local_changed {
                 report.updated_states += 1;
             }
@@ -1508,7 +1508,7 @@ async fn run_books_sync_phase(
                 serial_meta: None,
             };
             state.book_db.lock().upsert_book(&new_book)?;
-            apply_merged_state_locally(state, &mut new_book, &rs, cover_path)?;
+            apply_merged_state_locally(state, &mut new_book, &rs, cover_path, None)?;
             sync_marks.insert(
                 hash.clone(),
                 BookSyncMark {
@@ -1902,10 +1902,7 @@ fn collect_local_book_state(state: &SipState, book: &BookItem) -> Result<RemoteB
     let highlights: Vec<HighlightItem> = state
         .rss_db
         .lock()
-        .list_highlights(Some("book"), None)?
-        .into_iter()
-        .filter(|h| h.source_id == book.id)
-        .collect();
+        .list_book_highlights(&book.id)?;
 
     let max_ts = [
         book.last_read_at,
@@ -2155,13 +2152,21 @@ fn state_signature(s: &RemoteBookState) -> String {
     sha256_bytes(normalized.to_string().as_bytes())
 }
 
+/// 同步等待网络时，用户仍可能新增、修改或删除记录。这些变更留到下一轮同步。
+fn edited_since<T: Serialize>(snapshot: Option<&T>, current: Option<&T>) -> bool {
+    serde_json::to_value(snapshot).ok() != serde_json::to_value(current).ok()
+}
+
+/// `snapshot` 是合并所依据的本机状态。只有当时已存在的记录才能因合并而删除或覆盖。
 fn apply_merged_state_locally(
     state: &SipState,
     book: &mut BookItem,
     merged: &RemoteBookState,
     cover_path: Option<String>,
+    snapshot: Option<&RemoteBookState>,
 ) -> Result<bool> {
     let before = collect_local_book_state(state, book)?;
+    let base = snapshot.unwrap_or(&before);
     let changed = state_signature(&before) != state_signature(merged) || book.cover_path != cover_path;
 
     book.status = merged.status.clone();
@@ -2172,6 +2177,18 @@ fn apply_merged_state_locally(
     book.current_chapter = merged.current_chapter.clone();
     book.reading_seconds = merged.reading_seconds;
     book.last_read_at = merged.last_read_at;
+    // 等待期间继续读过这本书，保留刚写入的阅读位置。
+    if let Some(now) = state.book_db.lock().get_book(&book.id)?
+        .filter(|now| now.last_read_at > base.last_read_at && now.last_read_at > merged.last_read_at)
+    {
+        book.status = now.status;
+        book.progress_fraction = now.progress_fraction;
+        book.last_cfi = now.last_cfi;
+        book.last_page = now.last_page;
+        book.current_chapter = now.current_chapter;
+        book.reading_seconds = now.reading_seconds.max(merged.reading_seconds);
+        book.last_read_at = now.last_read_at;
+    }
     book.title = merged.title.clone();
     book.author = merged.author.clone();
     book.language = merged.language.clone();
@@ -2191,12 +2208,19 @@ fn apply_merged_state_locally(
 
         // Sync bookmarks
         let keep_bm: HashSet<&str> = merged.bookmarks.iter().map(|b| b.id.as_str()).collect();
-        for existing in db.list_bookmarks(&book.id)? {
-            if !keep_bm.contains(existing.id.as_str()) {
-                let _ = db.delete_bookmark_from_sync(&existing.id);
+        let known_bm: HashMap<&str, &BookBookmark> = base.bookmarks.iter().map(|b| (b.id.as_str(), b)).collect();
+        let current_bm: HashMap<String, BookBookmark> =
+            db.list_bookmarks(&book.id)?.into_iter().map(|b| (b.id.clone(), b)).collect();
+        for (id, existing) in &current_bm {
+            let removed = merged.deleted_bookmarks.get(id).is_some_and(|&ts| ts >= existing.created_at);
+            if !keep_bm.contains(id.as_str()) && (removed || known_bm.contains_key(id.as_str())) {
+                let _ = db.delete_bookmark_from_sync(id);
             }
         }
         for bm in &merged.bookmarks {
+            if edited_since(known_bm.get(bm.id.as_str()).copied(), current_bm.get(&bm.id)) {
+                continue;
+            }
             let mut local_bm = bm.clone();
             local_bm.book_id = book.id.clone();
             db.add_bookmark(&local_bm)?;
@@ -2207,12 +2231,19 @@ fn apply_merged_state_locally(
 
         // Sync AI chats
         let keep_chat: HashSet<&str> = merged.chats.iter().map(|c| c.id.as_str()).collect();
-        for existing in db.list_chats(&book.id)? {
-            if !keep_chat.contains(existing.id.as_str()) {
-                let _ = db.delete_chat_from_sync(&existing.id);
+        let known_chat: HashMap<&str, &BookChatSession> = base.chats.iter().map(|c| (c.id.as_str(), c)).collect();
+        let current_chat: HashMap<String, BookChatSession> =
+            db.list_chats(&book.id)?.into_iter().map(|c| (c.id.clone(), c)).collect();
+        for (id, existing) in &current_chat {
+            let removed = merged.deleted_chats.get(id).is_some_and(|&ts| ts >= existing.updated_at);
+            if !keep_chat.contains(id.as_str()) && (removed || known_chat.contains_key(id.as_str())) {
+                let _ = db.delete_chat_from_sync(id);
             }
         }
         for ch in &merged.chats {
+            if edited_since(known_chat.get(ch.id.as_str()).copied(), current_chat.get(&ch.id)) {
+                continue;
+            }
             let mut local_ch = ch.clone();
             local_ch.book_id = book.id.clone();
             db.save_chat(&local_ch)?;
@@ -2222,7 +2253,8 @@ fn apply_merged_state_locally(
         }
 
         // Sync draft
-        if merged.draft_updated_at > 0 || !merged.draft_text.is_empty() {
+        let draft_kept = before.draft_text == base.draft_text && before.draft_updated_at == base.draft_updated_at;
+        if draft_kept && (merged.draft_updated_at > 0 || !merged.draft_text.is_empty()) {
             db.save_draft_with_ts(&book.id, &merged.draft_text, merged.draft_updated_at)?;
         }
 
@@ -2234,18 +2266,20 @@ fn apply_merged_state_locally(
     // Sync book highlights inside RssDb (remapping source_id & source_url to local book.id)
     {
         let rss: &RssDb = &state.rss_db.lock();
-        let existing_hls: Vec<HighlightItem> = rss
-            .list_highlights(Some("book"), None)?
-            .into_iter()
-            .filter(|h| h.source_id == book.id)
-            .collect();
+        let known_hl: HashMap<&str, &HighlightItem> = base.highlights.iter().map(|h| (h.id.as_str(), h)).collect();
+        let current_hl: HashMap<String, HighlightItem> =
+            rss.list_book_highlights(&book.id)?.into_iter().map(|h| (h.id.clone(), h)).collect();
         let keep_hl: HashSet<&str> = merged.highlights.iter().map(|h| h.id.as_str()).collect();
-        for existing in existing_hls {
-            if !keep_hl.contains(existing.id.as_str()) {
-                let _ = rss.delete_highlight(&existing.id);
+        for (id, existing) in &current_hl {
+            let removed = merged.deleted_highlights.get(id).is_some_and(|&ts| ts >= existing.created_at);
+            if !keep_hl.contains(id.as_str()) && (removed || known_hl.contains_key(id.as_str())) {
+                let _ = rss.delete_highlight(id);
             }
         }
         for hl in &merged.highlights {
+            if edited_since(known_hl.get(hl.id.as_str()).copied(), current_hl.get(&hl.id)) {
+                continue;
+            }
             let mut local_hl = hl.clone();
             local_hl.source_kind = "book".to_string();
             local_hl.source_id = book.id.clone();

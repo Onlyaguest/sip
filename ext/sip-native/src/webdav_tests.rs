@@ -582,6 +582,12 @@ fn webdav_end_to_end_two_devices_merge_on_demand_and_discovery() {
         .filter(|h| h.source_id == book_a.id)
         .collect();
     assert_eq!(final_a_hls.len(), 3); // hl-a + hl-a2 + hl-b1 all preserved!
+    // v2 传输不含章节和链接，同步后本机仍须保留。
+    for (id, chapter) in [("hl-a", "第三章"), ("hl-a2", "第四章"), ("hl-b1", "第七章")] {
+        let hl = final_a_hls.iter().find(|h| h.id == id).unwrap();
+        assert_eq!(hl.time_label, chapter, "{id}");
+        assert!(hl.source_url.starts_with("sip://book/"), "{id}");
+    }
 
     // Idle fast-path test: only 1 HEAD request when clean & ETag matches
     let before_reqs = store.lock().request_count;
@@ -589,7 +595,7 @@ fn webdav_end_to_end_two_devices_merge_on_demand_and_discovery() {
         .rt
         .block_on(webdav_sync_now(&state_a, false))
         .unwrap();
-    assert_eq!(fast_rep["report"]["upToDate"], true);
+    assert_eq!(fast_rep["report"]["upToDate"], true, "{fast_rep}");
     assert_eq!(store.lock().request_count - before_reqs, 1);
 
     // Release local cache test
@@ -1966,6 +1972,72 @@ fn sync_v2_desktop_mobile_roundtrip_books_folders_transcripts_and_keys() {
     assert_eq!(state.local_keys.lock().get("openai").map(String::as_str), Some("sk-desktop-test-999"));
 }
 
+#[test]
+fn applying_merged_state_keeps_changes_made_while_syncing() {
+    let _serial = TEST_SYNC_LOCK.lock();
+    let dir = tempfile::tempdir().unwrap();
+    let state = make_test_state(dir.path());
+    let mut book = add_sample_book(&state, "同步期间.epub", b"PK\x03\x04CONCURRENT");
+    let mark = |id: &str, note: &str| HighlightItem {
+        id: id.into(),
+        source_kind: "book".into(),
+        source_id: book.id.clone(),
+        source_title: book.title.clone(),
+        source_author: book.author.clone(),
+        source_url: format!("sip://book/{}", book.id),
+        quote_orig: format!("原文 {id}"),
+        quote_zh: String::new(),
+        note: note.into(),
+        time_label: String::new(),
+        timestamp_sec: None,
+        created_at: 1000,
+        color: "amber".into(),
+        tags: vec![],
+        anchor_json: "{}".into(),
+        position_order: 0.0,
+        external_id: String::new(),
+        color_updated_at: 0,
+    };
+    {
+        let db = state.rss_db.lock();
+        for id in ["keep", "edited", "removed-here", "removed-there"] {
+            db.insert_highlight(&mark(id, "旧")).unwrap();
+        }
+    }
+    let snapshot = collect_local_book_state(&state, &book).unwrap();
+    assert_eq!(snapshot.highlights.len(), 4);
+    let mut remote = snapshot.clone();
+    remote.highlights.retain(|h| h.id != "removed-there");
+    remote.deleted_highlights.insert("removed-there".into(), 2000);
+    remote.highlights.push(mark("from-remote", "云端"));
+    let merged = merge_book_states(&snapshot, &remote);
+
+    // 网络请求期间，用户新增、修改并删除了划线，也继续往后读。
+    {
+        let db = state.rss_db.lock();
+        db.insert_highlight(&mark("added", "新")).unwrap();
+        db.insert_highlight(&mark("edited", "刚改的")).unwrap();
+        db.delete_highlight("removed-here").unwrap();
+    }
+    let mut later = book.clone();
+    later.progress_fraction = 0.8;
+    later.last_page = 80;
+    later.last_read_at += 60_000;
+    state.book_db.lock().apply_synced_book_state(&later).unwrap();
+
+    apply_merged_state_locally(&state, &mut book, &merged, None, Some(&snapshot)).unwrap();
+    let notes: BTreeMap<String, String> = state
+        .rss_db
+        .lock()
+        .list_book_highlights(&book.id)
+        .unwrap()
+        .into_iter()
+        .map(|h| (h.id, h.note))
+        .collect();
+    let expected = [("added", "新"), ("edited", "刚改的"), ("from-remote", "云端"), ("keep", "旧")];
+    assert_eq!(notes, expected.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect());
+    assert_eq!(state.book_db.lock().get_book(&book.id).unwrap().unwrap().last_page, 80);
+}
 
 #[test]
 fn webdav_check_isolated_reading_return_and_cleanup() -> anyhow::Result<()> {

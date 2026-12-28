@@ -301,8 +301,8 @@ pub fn export_highlights_markdown(state: &SipState) -> Result<Value> {
     let (mut items, mut doc_notes) = {
         let db = state.rss_db.lock();
         (
-            db.list_highlights(None, None)?,
-            db.list_article_doc_notes_as_highlights(None, None, 500)?,
+            db.list_all_highlights(None)?,
+            db.list_article_doc_notes_as_highlights(None, None, i64::MAX)?,
         )
     };
     items.append(&mut doc_notes);

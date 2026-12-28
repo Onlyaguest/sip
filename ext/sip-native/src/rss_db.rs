@@ -1,7 +1,7 @@
 /**
  * [INPUT]: wechat_mp 统一公众号链接。rss_fts 升级并维护全文索引键。rss_unsubscribe 在单个事务内移除订阅和普通缓存。depends on rusqlite::{Connection, params}, crate::discovery::lookup_bestblogs_wechat_for_legacy_t5t6, serde, serde_json, chrono
  * [OUTPUT]: 改色按独立时间戳同步，保留批注和线型。支持轻量两级分组（`feed_folder_parents`、严格封顶两层、`create_feed_folder_with_parent`/`set_feed_folder_parent`/`folder_and_descendants`、同级上移下移、重命名级联与删除自动提升子分组，以及父分组文章聚合查询）。批量映射文章标题和来源。同毫秒反馈按行号倒排。迁移合并公众号重复文章和阅读记录。摘要刷新保留全文。音频随听字幕单独保存，旧设置默认开启。简报独立按文章 ID 查询与写入。混合文字中的英文字母忽略大小写。检索字面量并转义通配符。重复同步内容相同时只更新抓取时间。最新列表按末行 ID 续读。先筛选有效划线再分页。单源统计仅读取该源。批量已读区分文章 ID 和订阅源 ID。目录检查与名称查询跳过未读聚合。已退订源的保留文章不再混入订阅流。提供 `list_articles_paged` 偏移分页、记忆闪电多池召回（`AmbientArticleCandidate`/`recall_ambient_article_candidates`，含剪藏/收藏/剔除批量已读后的真实已读/库内延伸）与持久缓存/忽略表（`ambient_recall_cache`/`ambient_dismissed`）、旧 `rss.t5t6.com` 微信公众号订阅自动迁移至 BestBlogs 源及 `FTS5 trigram + 零分配 INSTR/LIKE 正文与作者融合召回`（覆盖 1–2 字中文短词、英文缩写与中英混合检索）。支持精选源本地别名/跨模态分组/订阅态覆盖与公众号目录默认收敛、节目自定义名称与批量更新（含事务删除、恢复与批量标已读）、侧栏排序模式与展开记忆（`sidebarSortMode`/`sidebarExpandedFolders`）、任意订阅桶手动排序（`subscription_order`）与拖拽重排（`reorder_feed_folders`）以及订阅入库时间/内容活跃度聚合。支持社交动态与学习统计开关、动态元字段、study_pulse 与 hn_discussions 讨论缓存表。阅读状态和收藏独立保存，保留历史数据表。 保存频道倍速、精读语速。按名称移动现有分组，保留订阅关系。exports RssDb, HnDiscussionRow and core RSS domain models (PersonalFeed, QiaomuSource, RssArticle, SipSettings 含海报与 HN 双轨默认值)
- * [POS]: 单篇详情只读补齐旧网页视频。全文回填核对原文链接（含浏览器扩展按链接回填 `backfill_article_fulltext_by_link`）。仅为订阅补齐缺失的视频和封面。文章入库与 rss_bookmarks 共用事务。收藏按保存时间续页。订阅流隐藏未订阅的预览。正式订阅同时接管预览的来源编号与类型。为网页划线提供有效网址索引。提供本地订阅、文章、已读、标注与偏好存储。
+ * [POS]: 订阅刷新不覆盖已提取的全文（`fulltext_at`）。列表查询有条数上限，备份、统计和同步使用不限量的查询。单篇详情只读补齐旧网页视频。全文回填核对原文链接（含浏览器扩展按链接回填 `backfill_article_fulltext_by_link`）。仅为订阅补齐缺失的视频和封面。文章入库与 rss_bookmarks 共用事务。收藏按保存时间续页。订阅流隐藏未订阅的预览。正式订阅同时接管预览的来源编号与类型。为网页划线提供有效网址索引。提供本地订阅、文章、已读、标注与偏好存储。
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 use anyhow::Result;
@@ -901,6 +901,8 @@ impl RssDb {
             "ALTER TABLE personal_feeds ADD COLUMN avatar_url TEXT",
             "ALTER TABLE personal_feeds ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE articles ADD COLUMN social_meta_json TEXT",
+            // 正文由原网页提取的时间。0 表示正文来自订阅源。
+            "ALTER TABLE articles ADD COLUMN fulltext_at INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE highlights ADD COLUMN position_order REAL NOT NULL DEFAULT 0",
             "ALTER TABLE highlights ADD COLUMN external_id TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE highlights ADD COLUMN deleted_at INTEGER",
@@ -2446,7 +2448,9 @@ impl RssDb {
             let mut touch = tx.prepare_cached(
                 "UPDATE articles SET fetched_at=?18 WHERE id=?1 AND
                  (source_id,source_name,origin,title,title_zh,summary,link,image,
-                  audio_url,video_url,published,published_ts,content_html,
+                  audio_url,video_url,published,published_ts,
+                  CASE WHEN fulltext_at > 0 AND length(COALESCE(content_html, '')) >= length(COALESCE(?14, ''))
+                       THEN ?14 ELSE content_html END,
                   rewrite_title,rewrite_body,translation_md,social_meta_json)
                  IS (?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?19)",
             )?;
@@ -2517,7 +2521,7 @@ impl RssDb {
                       AND COALESCE(excluded.content_html, '') NOT LIKE '%x-article-body%'
                       AND length(COALESCE(articles.content_html, '')) > length(COALESCE(excluded.content_html, ''))
                      THEN articles.content_html
-                     WHEN (articles.id LIKE 'art:%' OR articles.link LIKE '%mp.weixin.qq.com%')
+                     WHEN (articles.fulltext_at > 0 OR articles.id LIKE 'art:%' OR articles.link LIKE '%mp.weixin.qq.com%')
                       AND length(COALESCE(articles.content_html, '')) > length(COALESCE(excluded.content_html, ''))
                      THEN articles.content_html
                      ELSE COALESCE(excluded.content_html, articles.content_html)
@@ -2588,10 +2592,11 @@ impl RssDb {
         self.conn.execute(
             "UPDATE articles SET
                content_html = COALESCE(?3, content_html),
+               fulltext_at = CASE WHEN ?3 IS NULL THEN fulltext_at ELSE ?6 END,
                video_url = CASE WHEN trim(COALESCE(video_url, '')) = '' THEN ?4 ELSE video_url END,
                image = CASE WHEN trim(COALESCE(image, '')) = '' THEN ?5 ELSE image END
              WHERE id = ?1 AND link = ?2 AND origin IN ('personal', 'newsletter_pool', 'qiaomu')",
-            params![id, link, article.fulltext_body(), article.video_url, article.lead_image],
+            params![id, link, article.fulltext_body(), article.video_url, article.lead_image, chrono::Utc::now().timestamp_millis()],
         )?;
         Ok(())
     }
@@ -2607,12 +2612,13 @@ impl RssDb {
         let updated = self.conn.execute(
             "UPDATE articles SET
                content_html = ?3,
+               fulltext_at = ?6,
                video_url = CASE WHEN trim(COALESCE(video_url, '')) = '' THEN ?4 ELSE video_url END,
                image = CASE WHEN trim(COALESCE(image, '')) = '' THEN ?5 ELSE image END
              WHERE (link = ?1 OR link = ?2)
                AND origin IN ('personal', 'newsletter_pool', 'qiaomu')
                AND length(COALESCE(content_html, '')) < length(?3)",
-            params![canonical_link, raw_link, content_html, video_url, lead_image],
+            params![canonical_link, raw_link, content_html, video_url, lead_image, chrono::Utc::now().timestamp_millis()],
         )?;
         Ok(updated)
     }
@@ -3303,10 +3309,55 @@ impl RssDb {
         Ok(())
     }
 
+    /// 供界面列表和检索使用，最多返回 500 条。导出、同步、去重和统计须用 `list_all_highlights`。
     pub fn list_highlights(
         &self,
         kind: Option<&str>,
         query: Option<&str>,
+    ) -> Result<Vec<HighlightItem>> {
+        self.query_highlights(kind, query, Some(500))
+    }
+
+    /// 返回全部有效划线，不设条数上限。
+    pub fn list_all_highlights(&self, kind: Option<&str>) -> Result<Vec<HighlightItem>> {
+        self.query_highlights(kind, None, None)
+    }
+
+    /// 单本书的全部划线，新的在前。与同步合并结果的顺序一致，避免签名反复变化。
+    pub fn list_book_highlights(&self, book_id: &str) -> Result<Vec<HighlightItem>> {
+        let mut items = self.list_highlights_for_source(book_id)?;
+        items.retain(|h| h.source_kind == "book");
+        items.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| a.id.cmp(&b.id)));
+        Ok(items)
+    }
+
+    pub fn count_articles(&self) -> Result<usize> {
+        Ok(self.conn.query_row("SELECT COUNT(*) FROM articles", [], |r| r.get::<_, i64>(0))? as usize)
+    }
+
+    /// 全库文章编号，新的在前。导出时逐篇读取正文，避免一次载入全部内容。
+    pub fn list_all_article_ids(&self) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id FROM articles ORDER BY published_ts DESC, fetched_at DESC, rowid ASC",
+        )?;
+        let ids = stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(ids)
+    }
+
+    /// 全库文章的链接与编号，供导入去重。
+    pub fn list_all_article_links(&self) -> Result<Vec<(String, String)>> {
+        let mut stmt = self.conn.prepare("SELECT link, id FROM articles WHERE link != ''")?;
+        let links = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(links)
+    }
+
+    fn query_highlights(
+        &self,
+        kind: Option<&str>,
+        query: Option<&str>,
+        cap: Option<usize>,
     ) -> Result<Vec<HighlightItem>> {
         let parsed = query
             .map(str::trim)
@@ -3342,7 +3393,11 @@ impl RssDb {
                 }
             }
         }
-        sql.push_str(" ORDER BY created_at DESC LIMIT 500");
+        sql.push_str(" ORDER BY created_at DESC");
+        // 复合条件在下方逐条匹配，收满才停。先截断会漏掉较早的结果。
+        if let Some(cap) = cap.filter(|_| !use_dsl) {
+            sql.push_str(&format!(" LIMIT {cap}"));
+        }
         let mut stmt = self.conn.prepare(&sql)?;
         let params_refs: Vec<&dyn rusqlite::ToSql> =
             bind.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
@@ -3378,6 +3433,9 @@ impl RssDb {
                 }
             }
             items.push(h);
+            if cap.is_some_and(|cap| items.len() >= cap) {
+                break;
+            }
         }
         Ok(items)
     }
@@ -3420,7 +3478,7 @@ impl RssDb {
                     .collect()
             })
             .unwrap_or_default();
-        let rows = stmt.query_map(params![limit.clamp(1, 500)], |r| {
+        let rows = stmt.query_map(params![limit.max(1)], |r| {
             let article_id: String = r.get(0)?;
             let doc_note: String = r.get(1)?;
             let labels_raw: String = r.get(2)?;
@@ -4665,7 +4723,7 @@ impl RssDb {
     }
 
     pub fn list_all_non_book_highlights(&self) -> Result<Vec<HighlightItem>> {
-        let all = self.list_highlights(None, None)?;
+        let all = self.list_all_highlights(None)?;
         Ok(all.into_iter().filter(|h| h.source_kind != "book").collect())
     }
 

@@ -10,7 +10,7 @@ use crate::book_webdav::{
     build_transport, choose_local_book_path, get_password, load_config, mime_for_format,
     WebDavConfig,
 };
-use crate::rss_db::{HighlightItem, PersonalFeed, RssArticle};
+use crate::rss_db::{HighlightItem, PersonalFeed, RssArticle, RssDb};
 use crate::state::SipState;
 use crate::webdav_client::SyncTransport;
 use anyhow::{anyhow, ensure, Result};
@@ -626,7 +626,7 @@ use books::sync_v2_books;
 mod subscriptions;
 use subscriptions::sync_v2_subscriptions;
 mod reading;
-use reading::{sync_v2_reading_state, highlight_item_to_synced, synced_to_highlight_item, sync_v2_highlights, sync_v2_vocab};
+use reading::{sync_v2_reading_state, highlight_item_to_synced, save_synced_highlight, sync_v2_highlights, sync_v2_vocab};
 mod content;
 use content::{sync_v2_transcripts, sync_v2_clips};
 mod settings;

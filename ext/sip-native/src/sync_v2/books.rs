@@ -1,5 +1,5 @@
 //! [INPUT]: 上层提供本机数据库与同步传输层。协议来自 sip-sync-core。
-//! [OUTPUT]: 书目、书内批注和按需下载。
+//! [OUTPUT]: 书目、书内批注和按需下载。只写入有变化的批注。
 //! [POS]: 同一书籍按文件摘要关联。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 use super::*;
@@ -182,7 +182,7 @@ fn collect_local_book_notes(state: &SipState, book: &BookItem) -> BookNotesDomai
         .lock()
         .list_tombstones("highlight", Some(&book.file_hash))
         .unwrap_or_default();
-    if let Ok(list) = state.rss_db.lock().list_highlights(Some("book"), Some(&book.id)) {
+    if let Ok(list) = state.rss_db.lock().list_book_highlights(&book.id) {
         for h in list {
             highlights.insert(h.id.clone(), highlight_item_to_synced(&h, &book.file_hash));
         }
@@ -462,8 +462,8 @@ pub(super) async fn sync_v2_books(
         if book.file_hash.is_empty() {
             continue;
         }
-        let mut notes = collect_local_book_notes(state, book);
-        let mut changed_from_peer = false;
+        let known = collect_local_book_notes(state, book);
+        let mut notes = known.clone();
         for (pid, manifest, _) in peer_manifests {
             let Some(rh) = manifest.book_note_hashes.get(&book.file_hash) else {
                 continue;
@@ -477,11 +477,12 @@ pub(super) async fn sync_v2_books(
             let npath = device_book_notes_path(pid, &book.file_hash);
             if let Some(rnotes) = fetch_gz_domain::<BookNotesDomain>(client, &npath).await? {
                 notes = merge_book_notes(&notes, &rnotes);
-                changed_from_peer = true;
             }
         }
-        if changed_from_peer {
-            apply_book_notes_locally(state, book, &notes);
+        // 版本时间不影响内容，对方没有新内容时不写库，也不计入更新。
+        let changed = BookNotesDomain { updated_hlc: known.updated_hlc.clone(), ..notes.clone() } != known;
+        if changed {
+            apply_book_notes_locally(state, book, &known, &notes);
             report.updated_book_states += 1;
         }
         let has_content = !notes.bookmarks.is_empty()
@@ -523,7 +524,7 @@ pub(super) async fn sync_v2_books(
     Ok(uploaded_any || pushed)
 }
 
-fn apply_book_notes_locally(state: &SipState, book: &BookItem, notes: &BookNotesDomain) {
+fn apply_book_notes_locally(state: &SipState, book: &BookItem, known: &BookNotesDomain, notes: &BookNotesDomain) {
     {
         let db = state.book_db.lock();
         for bm in notes.bookmarks.values() {
@@ -578,7 +579,11 @@ fn apply_book_notes_locally(state: &SipState, book: &BookItem, notes: &BookNotes
         }
     }
     let rss = state.rss_db.lock();
-    for h in notes.highlights.values() {
+    for (id, h) in &notes.highlights {
+        // 没有变化的划线不重写，也不会盖掉等待网络时的修改。
+        if known.highlights.get(id) == Some(h) {
+            continue;
+        }
         if !h.deleted_hlc.is_zero() && h.deleted_hlc >= h.updated_hlc {
             let _ = state.book_db.lock().record_tombstone(
                 "highlight",
@@ -589,7 +594,7 @@ fn apply_book_notes_locally(state: &SipState, book: &BookItem, notes: &BookNotes
             let _ = rss.delete_highlight_raw(&h.id);
             continue;
         }
-        let _ = rss.insert_highlight(&synced_to_highlight_item(h, "book", &book.id));
+        let _ = save_synced_highlight(&rss, h, "book", &book.id);
     }
 }
 

@@ -1,5 +1,5 @@
 //! [INPUT]: 上层提供本机数据库与同步传输层。协议来自 sip-sync-core。
-//! [OUTPUT]: 阅读进度、划线与生词。
+//! [OUTPUT]: 阅读进度、划线与生词。接收划线时保留本机的章节名、原文链接和外部编号。
 //! [POS]: 播放进度需要额外授权。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 use super::*;
@@ -248,6 +248,26 @@ pub(super) fn synced_to_highlight_item(h: &SyncedHighlight, kind_override: &str,
     }
 }
 
+/// 传输格式不含章节名、原文链接和外部编号。本机已有这条划线时保留这些字段。
+pub(super) fn save_synced_highlight(db: &RssDb, h: &SyncedHighlight, kind: &str, source_id: &str) -> Result<()> {
+    let mut item = synced_to_highlight_item(h, kind, source_id);
+    if let Some(old) = db.get_highlight(&h.id)? {
+        if parse_anchor_json(&old.anchor_json) == h.anchor {
+            item.anchor_json = old.anchor_json;
+        }
+        if !old.time_label.is_empty() {
+            item.time_label = old.time_label;
+        }
+        item.source_url = old.source_url;
+        item.position_order = old.position_order;
+        item.external_id = old.external_id;
+    } else if item.source_kind == "book" {
+        item.source_url = format!("sip://book/{}", urlencoding::encode(&item.source_id));
+        item.position_order = h.anchor.as_ref().map_or(0.0, |a| a.fraction);
+    }
+    db.insert_highlight(&item)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn sync_v2_highlights(
     state: &SipState,
@@ -316,7 +336,7 @@ pub(super) async fn sync_v2_highlights(
                 continue;
             }
             if local.items.get(&h.id) != Some(h) && !h.quote_orig.is_empty() {
-                let _ = db.insert_highlight(&synced_to_highlight_item(h, "", ""));
+                let _ = save_synced_highlight(&db, h, "", "");
                 applied += 1;
             }
         }

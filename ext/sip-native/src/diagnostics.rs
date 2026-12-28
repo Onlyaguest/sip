@@ -346,7 +346,7 @@ pub fn run_diagnostics(state: &SipState) -> DiagnosticsReport {
 
     // 1. Database health
     let db_check = {
-        let hl_res = state.rss_db.lock().list_highlights(None, None).map(|v| v.len());
+        let hl_res = state.rss_db.lock().count_highlights();
         let book_res = state.book_db.lock().list_books().map(|v| v.len());
         match (hl_res, book_res) {
             (Ok(hl), Ok(books)) => DiagnosticCheck {

@@ -563,14 +563,7 @@ pub fn handle_get_document(state: &Arc<SipState>, args: &Value) -> Result<Value>
         let bookmarks = state.book_db.lock().list_bookmarks(&book.id)?;
         let chats = state.book_db.lock().list_chats(&book.id)?;
         let draft = state.book_db.lock().get_draft(&book.id);
-        let all_hls = state
-            .rss_read()
-            .list_highlights(Some("book"), None)
-            .unwrap_or_default();
-        let hls: Vec<_> = all_hls
-            .into_iter()
-            .filter(|h| h.source_id == book.id)
-            .collect();
+        let hls = state.rss_read().list_book_highlights(&book.id).unwrap_or_default();
         let note_md = crate::book_ai::export_book_reading_note(state, &book.id)
             .ok()
             .and_then(|v| v.get("markdown").and_then(Value::as_str).map(str::to_string))
@@ -2550,14 +2543,7 @@ pub fn handle_get_book(state: &Arc<SipState>, args: &Value) -> Result<Value> {
     let bookmarks = state.book_db.lock().list_bookmarks(&book.id)?;
     let chats = state.book_db.lock().list_chats(&book.id)?;
     let draft = state.book_db.lock().get_draft(&book.id);
-    let all_hls = state
-        .rss_read()
-        .list_highlights(Some("book"), None)
-        .unwrap_or_default();
-    let hls: Vec<_> = all_hls
-        .into_iter()
-        .filter(|h| h.source_id == book.id)
-        .collect();
+    let hls = state.rss_read().list_book_highlights(&book.id).unwrap_or_default();
     let note_md = crate::book_ai::export_book_reading_note(state, &book.id)
         .ok()
         .and_then(|v| v.get("markdown").and_then(Value::as_str).map(str::to_string))

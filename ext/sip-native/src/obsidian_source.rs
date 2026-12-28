@@ -1391,7 +1391,7 @@ pub fn export_to_obsidian_vault(
     let (articles, all_highlights) = {
         let db = state.rss_db.lock();
         let arts = db.list_articles(None, None, None, None, false, false, Some(effective_dsl), 300)?;
-        let hls = db.list_highlights(None, None)?;
+        let hls = db.list_all_highlights(None)?;
         (arts, hls)
     };
 

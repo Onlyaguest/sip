@@ -632,7 +632,7 @@ pub fn kindle_sync_pull(state: &SipState, payload: &Value) -> Result<Value> {
         .unwrap_or("/mnt/us/documents");
 
     let books = state.book_db.lock().list_books()?;
-    let existing_hls = state.rss_db.lock().list_highlights(Some("book"), None)?;
+    let existing_hls = state.rss_db.lock().list_all_highlights(Some("book"))?;
     let mut existing_keys: HashSet<(String, String)> = existing_hls
         .iter()
         .map(|h| (h.source_id.clone(), normalize_quote_key(&h.quote_orig)))
@@ -656,12 +656,12 @@ pub fn kindle_sync_pull(state: &SipState, payload: &Value) -> Result<Value> {
         device_files_scanned = 1;
         let mut matched_articles: Vec<String> = Vec::new();
         let mut all_existing = existing_keys.clone();
-        if let Ok(art_hls) = state.rss_db.lock().list_highlights(Some("article"), None) {
+        if let Ok(art_hls) = state.rss_db.lock().list_all_highlights(Some("article")) {
             for h in art_hls {
                 all_existing.insert((h.source_id, normalize_quote_key(&h.quote_orig)));
             }
         }
-        if let Ok(obs_hls) = state.rss_db.lock().list_highlights(Some("obsidian"), None) {
+        if let Ok(obs_hls) = state.rss_db.lock().list_all_highlights(Some("obsidian")) {
             for h in obs_hls {
                 all_existing.insert((h.source_id, normalize_quote_key(&h.quote_orig)));
             }

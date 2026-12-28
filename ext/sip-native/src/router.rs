@@ -2433,9 +2433,9 @@ pub fn dispatch(route: &str, body: &str) -> Result<String> {
             let mut books = state.book_db.lock().list_books()?;
             crate::book_extract::backfill_missing_covers(&state, &mut books);
             crate::book_source::db::attach_serial_meta(&state.book_db.lock(), &mut books);
-            let book_hls = state.rss_db.lock().list_highlights(Some("book"), None).unwrap_or_default();
+            let counts = state.rss_read().count_highlights_by_kind("book").unwrap_or_default();
             for b in &mut books {
-                b.highlight_count = book_hls.iter().filter(|h| h.source_id == b.id).count() as i64;
+                b.highlight_count = counts.get(&b.id).copied().unwrap_or(0);
             }
             json!({
                 "books": books,

@@ -457,14 +457,12 @@ pub fn get_mcp_status_payload(state: &SipState) -> Value {
     let hl_count = state
         .rss_db
         .lock()
-        .list_highlights(None, None)
-        .map(|v| v.len())
+        .count_highlights()
         .unwrap_or(0);
     let art_count = state
         .rss_db
         .lock()
-        .list_articles(None, None, None, None, false, false, None, 500)
-        .map(|v| v.len())
+        .count_articles()
         .unwrap_or(0);
     let book_count = state
         .book_db
