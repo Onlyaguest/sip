@@ -3616,6 +3616,7 @@ export function ArticleReader(props: {
         }}
         ref={(r) => { articleScrollRef = r; }}
         smoothWheel={articleWheel().smoothWheel}
+        wheelMomentum={articleWheel().wheelMomentum}
         wheelLineHeight={articleWheel().wheelLineHeight}
         scrollEventThrottle={48}
         class={"flex-1 " + surface()}

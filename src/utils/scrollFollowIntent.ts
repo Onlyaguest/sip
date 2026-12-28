@@ -15,13 +15,15 @@ export const JUMP_PILL_SHOW_IDLE_PX = 140;
 export const JUMP_PILL_HIDE_PX = 20;
 
 export type ArticleWheelSpeed = "slow" | "normal" | "fast";
+// momentum：每格立即移动，快滚加速，停手后滑行。smooth：Chrome 的 100–200 ms 缓入缓出。
+export type ArticleWheelMotion = "momentum" | "smooth" | "direct";
 
 // NSH 只对普通滚轮应用行步长。Mac 默认 10pt、Windows 默认 16pt，标准档统一提高到约一行正文。
 // 触控板与精确滚轮按系统点数移动，不经过这里的倍率换算。
 const wheelPoints = { slow: 20, normal: 40, fast: 60 };
-export function articleWheelSettings(os: string, speed: ArticleWheelSpeed, smooth: boolean) {
-  if (os !== "macos" && os !== "windows") return { smoothWheel: true, wheelLineHeight: 0 };
-  return { smoothWheel: smooth, wheelLineHeight: wheelPoints[speed] };
+export function articleWheelSettings(os: string, speed: ArticleWheelSpeed, motion: ArticleWheelMotion) {
+  if (os !== "macos" && os !== "windows") return { smoothWheel: true, wheelMomentum: false, wheelLineHeight: 0 };
+  return { smoothWheel: motion === "smooth", wheelMomentum: motion === "momentum", wheelLineHeight: wheelPoints[speed] };
 }
 
 export interface WheelIntent {

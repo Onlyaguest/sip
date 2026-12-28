@@ -5,8 +5,7 @@
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import { platform, reduceMotion, Scroll, signal, Text, View, type ScrollRef } from "nsh";
-import { ArtToggle } from "./ArtControls";
-import type { ArticleWheelSpeed } from "../utils/scrollFollowIntent";
+import type { ArticleWheelMotion, ArticleWheelSpeed } from "../utils/scrollFollowIntent";
 import { articleWheel, wheelMotion, wheelSpeed, readingProgressMode, setReadingProgressMode, type ReadingProgressMode } from "../store/readingProgress";
 import { t } from "../utils/i18n";
 import { Play } from "./Icons";
@@ -94,9 +93,15 @@ export function ReadingProgressSettings(props: { borderedTop?: boolean } = {}) {
             <If when={!reduceMotion()} else={
               <Text class="text-[12px] text-muted-foreground">{t("articleWheel.reduced")}</Text>
             }>
-              <ArtToggle id="article-wheel-smooth" label={t("articleWheel.smooth")}
-                value={() => wheelMotion.read() === "smooth"}
-                change={on => { void wheelMotion.set(on ? "smooth" : "direct"); }} />
+              {/* 试用版对比三种手感。合入正式版前再定去留，并补四语文案。 */}
+              <SipSegmentedControl<ArticleWheelMotion>
+                options={() => [
+                  { id: "momentum", label: "惯性（新）", testID: "article-wheel-momentum" },
+                  { id: "smooth", label: "平滑（现在）", testID: "article-wheel-smooth" },
+                  { id: "direct", label: "直接", testID: "article-wheel-direct" },
+                ]}
+                value={wheelMotion.read} onChange={value => { void wheelMotion.set(value); }}
+              />
             </If>
             <Text class="text-[11.5px] leading-[17px] text-muted-foreground">{t("articleWheel.hint")}</Text>
           </View>
@@ -105,7 +110,7 @@ export function ReadingProgressSettings(props: { borderedTop?: boolean } = {}) {
 
       <View class="relative overflow-hidden rounded-xl border border-border bg-background pt-3"
         style={{ width: wide() ? 250 : "100%", height: previewHeight + 44, flexShrink: 0 }}>
-        <Scroll ref={ref => { sample = ref; }} smoothWheel={articleWheel().smoothWheel}
+        <Scroll ref={ref => { sample = ref; }} smoothWheel={articleWheel().smoothWheel} wheelMomentum={articleWheel().wheelMomentum}
           wheelLineHeight={articleWheel().wheelLineHeight} scrollEventThrottle={32} contentClass="items-center"
           testID="settings-reading-progress-preview" accessibilityLabel={t("readingProgress.preview")}
           style={{ height: previewHeight, flexShrink: 0 }}

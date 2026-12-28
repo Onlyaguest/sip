@@ -6,7 +6,7 @@
  */
 import { computed, platform, reduceMotion, signal, Storage } from "nsh";
 import { t } from "../utils/i18n";
-import { articleWheelSettings, type ArticleWheelSpeed } from "../utils/scrollFollowIntent";
+import { articleWheelSettings, type ArticleWheelMotion, type ArticleWheelSpeed } from "../utils/scrollFollowIntent";
 import { notify } from "./appStore";
 
 function preference<T extends string>(key: string, choices: readonly T[], error: "readingProgress.saveError" | "articleWheel.saveError", enabled = true) {
@@ -44,7 +44,7 @@ export const setReadingProgressMode = progress.set;
 const mac = platform.os === "macos";
 const desktopWheel = mac || platform.os === "windows";
 export const wheelSpeed = preference<ArticleWheelSpeed>("sip.reading.wheelSpeed", ["normal", "slow", "fast"], "articleWheel.saveError", desktopWheel);
-export const wheelMotion = preference("sip.reading.wheelMotion", ["smooth", "direct"] as const, "articleWheel.saveError", desktopWheel);
+export const wheelMotion = preference<ArticleWheelMotion>("sip.reading.wheelMotion", ["momentum", "smooth", "direct"], "articleWheel.saveError", desktopWheel);
 export const articleWheel = computed(() =>
-  articleWheelSettings(platform.os, wheelSpeed.read(), wheelMotion.read() === "smooth" && !reduceMotion()),
+  articleWheelSettings(platform.os, wheelSpeed.read(), reduceMotion() ? "direct" : wheelMotion.read()),
 );

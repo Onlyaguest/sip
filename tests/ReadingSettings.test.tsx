@@ -134,13 +134,13 @@ test("Mac 文章滚轮可搜索，标准档默认平滑，快速和直接滚动�
   await app.waitFor("id:article-document");
   await findProgress(app, "文章滚轮速度");
   expect(app.accessibility("id:article-wheel-normal")?.selected).toBe(true);
-  expect(app.accessibility("id:article-wheel-smooth")?.checked).toBe("true");
+  expect(app.accessibility("id:article-wheel-momentum")?.selected).toBe(true);
   await app.press("id:article-wheel-fast");
-  await app.press("id:article-wheel-smooth");
+  await app.press("id:article-wheel-direct");
   await app.waitUntil(() => app.storage()["sip.reading.wheelSpeed"] === "fast");
   await app.waitUntil(() => app.storage()["sip.reading.wheelMotion"] === "direct");
   expect(app.accessibility("id:article-wheel-fast")?.selected).toBe(true);
-  expect(app.accessibility("id:article-wheel-smooth")?.checked).toBe("false");
+  expect(app.accessibility("id:article-wheel-direct")?.selected).toBe(true);
 });
 
 test("减少动态效果优先，保留速度与原有平滑偏好", async () => {

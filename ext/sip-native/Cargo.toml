@@ -19,7 +19,8 @@ cli = ["dep:clap", "dep:clap_complete"]
 serde_json = "1"
 
 [dependencies]
-nsh-core = "=0.11.1"
+# 试用：与 nightly 2026-12-28 同一提交。正式合入时改回发布版本。
+nsh-core = { git = "https://github.com/longbridge/nsh", rev = "5bed94a253341dde630d33452ee3b693c419c661" }
 subcast-core = { path = "../subcast-core" }
 sip-sync-core = { path = "../sip-sync-core" }
 anyhow = "1"
