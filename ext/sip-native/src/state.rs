@@ -1,7 +1,7 @@
 /**
  * [INPUT]: 从 media_save 读取下载详情。为 Sip 的单集数据库注册上一版快照。depends on subcast_core::ctx::{CoreCtx, ProgressEvent}, rss_db::{RssArticle, RssDb}, tokio::runtime::Runtime
  * [OUTPUT]: 按单集缓存实时字幕。按时间排序去重。预览全文只补齐同一篇订阅的空缺视频和图片。每个 SipState 独立保存媒体标题快照。exports SipState singleton (with bounded preview article cache, unified resolver, and `#[cfg(test)]` temp-dir data isolation), TaskStatus progress tracker, live stream text/status hub, and CLI concurrency/abort registries
- * [POS]: Process-wide native runtime container shared by all SipEngine RPC routes in ext/sip-native
+ * [POS]: 读取优先使用空闲连接。Process-wide native runtime container shared by all SipEngine RPC routes in ext/sip-native
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 use crate::book_db::BookDb;
@@ -434,8 +434,12 @@ impl SipState {
         if self.rss_readers.is_empty() {
             return self.rss_db.lock();
         }
-        let idx = self.rss_read_cursor.fetch_add(1, Ordering::Relaxed) % self.rss_readers.len();
-        self.rss_readers[idx].lock()
+        let count = self.rss_readers.len();
+        let start = self.rss_read_cursor.fetch_add(1, Ordering::Relaxed) % count;
+        // 先用空闲连接。全部占用时才排队，避免慢查询挡住其他读取。
+        (0..count)
+            .find_map(|step| self.rss_readers[(start + step) % count].try_lock())
+            .unwrap_or_else(|| self.rss_readers[start].lock())
     }
 
     pub fn invalidate_stream_profile_cache(&self) {

@@ -37,8 +37,8 @@ test("long articles keep all eligible blocks and respect the native request limi
       (map) => Object.assign(output, map),
     );
     expect(count).toBe(size);
-    expect(sizes.length).toBe(Math.ceil(size / 48));
-    expect(sizes.every((n) => n <= 48)).toBe(true);
+    expect(sizes.length).toBe(Math.ceil(size / 10));
+    expect(sizes.every((n) => n <= 10)).toBe(true);
     expect(texts.every((text) => output[text] === "译文 " + text)).toBe(true);
   }
 });
@@ -74,35 +74,65 @@ test("switching articles discards the in-flight result and stops later requests"
   expect(count).toBe(0);
 });
 
+test("首批独占请求，其余批次最多两路并行，失败后不再发起新请求", async () => {
+  let running = 0;
+  const seen: number[] = [];
+  const count = await translateArticleBatches(
+    paragraphs(60),
+    async (batch) => {
+      seen.push(++running);
+      await new Promise((done) => setTimeout(done, 5));
+      running--;
+      return { translations: batch.map((text) => "译文 " + text) };
+    },
+    () => true,
+    () => {},
+  );
+  expect(count).toBe(60);
+  expect(seen[0]).toBe(1);
+  expect(Math.max(...seen)).toBe(2);
+
+  let calls = 0;
+  let message = "";
+  await translateArticleBatches(
+    paragraphs(97),
+    async () => { calls++; throw new Error("断网"); },
+    () => true,
+    () => {},
+  ).catch((error) => { message = String(error); });
+  expect(calls).toBe(1);
+  expect(message).toContain("断网");
+});
+
 test("阅读器只重试缺段，切文后复用全部批次的译文", async () => {
   using app = await open("./Bilingual.tsx", { locale: "zh-CN" });
   await app.waitFor("id:bilingual-error-retry-btn");
   await app.waitFor("text:有 1 段未获得译文，请重试");
-  await app.waitFor("text:请求 long/48,long/48,long/1 完毕");
+  await app.waitFor("text:请求 long/10,long/10,long/10,long/10,long/10,long/10,long/10,long/10,long/10,long/7 完毕");
   await app.press("id:bilingual-error-retry-btn");
   await app.waitFor("text:Read chapter 48 about rivers.\n河流篇第 48 章");
   await app.waitFor("text:Read chapter 97 about rivers.\n河流篇第 97 章");
   expect(app.shows("id:bilingual-error-banner")).toBe(false);
   await app.press("id:short");
-  await app.waitFor("text:请求 long/48,long/48,long/1,long/1,short/1 完毕");
+  await app.waitFor("text:请求 long/10,long/10,long/10,long/10,long/10,long/10,long/10,long/10,long/10,long/7,long/1,short/1 完毕");
   await app.press("id:long");
   await app.waitFor("text:Read chapter 97 about rivers.\n河流篇第 97 章");
-  expect(app.shows("text:请求 long/48,long/48,long/1,long/1,short/1 完毕")).toBe(true);
+  expect(app.shows("text:请求 long/10,long/10,long/10,long/10,long/10,long/10,long/10,long/10,long/10,long/7,long/1,short/1 完毕")).toBe(true);
   await app.press("id:bilingual-mode-orig");
   await app.press("id:bilingual-retranslate-btn");
-  await app.waitFor("text:请求 long/48,long/48,long/1,long/1,short/1,long/48,long/48,long/1 完毕");
+  await app.waitFor("text:请求 long/10,long/10,long/10,long/10,long/10,long/10,long/10,long/10,long/10,long/7,long/1,short/1,long/10,long/10,long/10,long/10,long/10,long/10,long/10,long/10,long/10,long/7 完毕");
 });
 
 test("关闭双语时，迟到的首批译文不能触发下一批", async () => {
   using app = await open("./Bilingual.tsx", { locale: "zh-CN" });
   await app.waitFor("id:bilingual-error-retry-btn");
   await app.press("id:delayed");
-  await app.waitFor("text:请求 long/48,long/48,long/1,delayed/48 完毕");
+  await app.waitFor("text:请求 long/10,long/10,long/10,long/10,long/10,long/10,long/10,long/10,long/10,long/7,delayed/10 完毕");
   await app.press("id:bilingual-mode-orig");
   await app.press("id:finish");
   await app.wait(30);
   expect(app.shows("id:bilingual-article-body")).toBe(false);
-  expect(app.shows("text:请求 long/48,long/48,long/1,delayed/48 完毕")).toBe(true);
+  expect(app.shows("text:请求 long/10,long/10,long/10,long/10,long/10,long/10,long/10,long/10,long/10,long/7,delayed/10 完毕")).toBe(true);
 });
 
 test("skips schemeless URLs and bare domains while keeping mixed prose translatable", () => {
@@ -147,7 +177,7 @@ test("已有部分译文时，剩余段落失败不误报全篇未能获取译�
   await app.press("id:bilingual-error-retry-btn");
   await app.waitFor("text:有 1 段未获得译文，请重试");
   expect(app.shows("text:未能获取双语译文，请检查网络代理或 AI 模型配置")).toBe(false);
-  await app.waitFor("text:请求 long/48,long/48,long/1,partial/1,partial/1 完毕");
+  await app.waitFor("text:请求 long/10,long/10,long/10,long/10,long/10,long/10,long/10,long/10,long/10,long/7,partial/1,partial/1 完毕");
 });
 
 test("clipped images can share a line with another image or a caption link", () => {

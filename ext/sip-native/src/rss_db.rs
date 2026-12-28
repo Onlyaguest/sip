@@ -1,7 +1,7 @@
 /**
  * [INPUT]: wechat_mp 统一公众号链接。rss_fts 升级并维护全文索引键。rss_unsubscribe 在单个事务内移除订阅和普通缓存。depends on rusqlite::{Connection, params}, crate::discovery::lookup_bestblogs_wechat_for_legacy_t5t6, serde, serde_json, chrono
  * [OUTPUT]: 改色按独立时间戳同步，保留批注和线型。支持轻量两级分组（`feed_folder_parents`、严格封顶两层、`create_feed_folder_with_parent`/`set_feed_folder_parent`/`folder_and_descendants`、同级上移下移、重命名级联与删除自动提升子分组，以及父分组文章聚合查询）。批量映射文章标题和来源。同毫秒反馈按行号倒排。迁移合并公众号重复文章和阅读记录。摘要刷新保留全文。音频随听字幕单独保存，旧设置默认开启。简报独立按文章 ID 查询与写入。混合文字中的英文字母忽略大小写。检索字面量并转义通配符。重复同步内容相同时只更新抓取时间。最新列表按末行 ID 续读。先筛选有效划线再分页。单源统计仅读取该源。批量已读区分文章 ID 和订阅源 ID。目录检查与名称查询跳过未读聚合。已退订源的保留文章不再混入订阅流。提供 `list_articles_paged` 偏移分页、记忆闪电多池召回（`AmbientArticleCandidate`/`recall_ambient_article_candidates`，含剪藏/收藏/剔除批量已读后的真实已读/库内延伸）与持久缓存/忽略表（`ambient_recall_cache`/`ambient_dismissed`）、旧 `rss.t5t6.com` 微信公众号订阅自动迁移至 BestBlogs 源及 `FTS5 trigram + 零分配 INSTR/LIKE 正文与作者融合召回`（覆盖 1–2 字中文短词、英文缩写与中英混合检索）。支持精选源本地别名/跨模态分组/订阅态覆盖与公众号目录默认收敛、节目自定义名称与批量更新（含事务删除、恢复与批量标已读）、侧栏排序模式与展开记忆（`sidebarSortMode`/`sidebarExpandedFolders`）、任意订阅桶手动排序（`subscription_order`）与拖拽重排（`reorder_feed_folders`）以及订阅入库时间/内容活跃度聚合。支持社交动态与学习统计开关、动态元字段、study_pulse 与 hn_discussions 讨论缓存表。阅读状态和收藏独立保存，保留历史数据表。 保存频道倍速、精读语速。按名称移动现有分组，保留订阅关系。exports RssDb, HnDiscussionRow and core RSS domain models (PersonalFeed, QiaomuSource, RssArticle, SipSettings 含海报与 HN 双轨默认值)
- * [POS]: 单篇详情只读补齐旧网页视频。全文回填核对原文链接（含浏览器扩展按链接回填 `backfill_article_fulltext_by_link`）。仅为订阅补齐缺失的视频和封面。文章入库与 rss_bookmarks 共用事务。收藏按保存时间续页。订阅流隐藏未订阅的预览。正式订阅同时接管预览的来源编号与类型。为网页划线提供有效网址索引。提供本地订阅、文章、已读、标注与偏好存储。
+ * [POS]: `feed_http_cache` 保存订阅的校验信息，退订时清除。单篇详情只读补齐旧网页视频。全文回填核对原文链接（含浏览器扩展按链接回填 `backfill_article_fulltext_by_link`）。仅为订阅补齐缺失的视频和封面。文章入库与 rss_bookmarks 共用事务。收藏按保存时间续页。订阅流隐藏未订阅的预览。正式订阅同时接管预览的来源编号与类型。为网页划线提供有效网址索引。提供本地订阅、文章、已读、标注与偏好存储。
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 use anyhow::Result;
@@ -102,6 +102,15 @@ impl Default for PersonalFeed {
             latest_published_ts: 0,
         }
     }
+}
+
+/// 订阅源上次成功入库时的 HTTP 校验信息。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct FeedHttpCache {
+    pub etag: String,
+    pub last_modified: String,
+    pub body_hash: String,
+    pub item_count: i64,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -873,6 +882,18 @@ impl RssDb {
                 deleted_at INTEGER NOT NULL,
                 PRIMARY KEY (scope, item_id)
             );
+            CREATE TABLE IF NOT EXISTS feed_http_cache (
+                feed_id TEXT PRIMARY KEY,
+                url TEXT NOT NULL,
+                revision TEXT NOT NULL,
+                etag TEXT NOT NULL DEFAULT '',
+                last_modified TEXT NOT NULL DEFAULT '',
+                body_hash TEXT NOT NULL DEFAULT '',
+                item_count INTEGER NOT NULL DEFAULT 0
+            );
+            -- 退订会清理文章。重新订阅时必须完整拉取。
+            CREATE TRIGGER IF NOT EXISTS trg_feed_http_cache_ad AFTER DELETE ON personal_feeds
+            BEGIN DELETE FROM feed_http_cache WHERE feed_id = OLD.id; END;
             CREATE TABLE IF NOT EXISTS ambient_recall_cache (
                 article_id TEXT PRIMARY KEY,
                 hydrated INTEGER NOT NULL DEFAULT 0,
@@ -925,9 +946,19 @@ impl RssDb {
             [],
         );
         let _ = conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_articles_origin_source_ts ON articles(origin, source_id, published_ts DESC)",
+            // 末列带上编号，未读统计只读索引，不再逐行读取文章。
+            "CREATE INDEX IF NOT EXISTS idx_articles_origin_source_ts_id ON articles(origin, source_id, published_ts DESC, id)",
             [],
         );
+        let _ = conn.execute("DROP INDEX IF EXISTS idx_articles_origin_source_ts", []);
+        // 打开文章时要从已读历史里召回相关内容。缺少这些索引会逐篇扫描整张表。
+        for ddl in [
+            "CREATE INDEX IF NOT EXISTS idx_read_state_at ON read_state(read_at)",
+            "CREATE INDEX IF NOT EXISTS idx_behavior_item ON behavior_events(item_id, event_type)",
+            "CREATE INDEX IF NOT EXISTS idx_study_pulse_item ON study_pulse(item_id, seconds)",
+        ] {
+            let _ = conn.execute(ddl, []);
+        }
         let _ = conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_highlights_active_kind_source ON highlights(source_kind, source_id) WHERE deleted_at IS NULL",
             [],
@@ -2355,6 +2386,34 @@ impl RssDb {
         }
         self.set_kv("media_show_names", &serde_json::to_string(&map)?)?;
         Ok(map)
+    }
+
+    /// 只返回地址与解析版本均未变化的校验信息。
+    pub(crate) fn feed_http_cache(&self, feed_id: &str, url: &str, revision: &str) -> Result<Option<FeedHttpCache>> {
+        Ok(self
+            .conn
+            .prepare_cached(
+                "SELECT etag, last_modified, body_hash, item_count FROM feed_http_cache
+                 WHERE feed_id = ?1 AND url = ?2 AND revision = ?3",
+            )?
+            .query_row(params![feed_id, url, revision], |r| {
+                Ok(FeedHttpCache {
+                    etag: r.get(0)?,
+                    last_modified: r.get(1)?,
+                    body_hash: r.get(2)?,
+                    item_count: r.get(3)?,
+                })
+            })
+            .optional()?)
+    }
+
+    pub(crate) fn save_feed_http_cache(&self, feed_id: &str, url: &str, revision: &str, c: &FeedHttpCache) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO feed_http_cache(feed_id, url, revision, etag, last_modified, body_hash, item_count)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![feed_id, url, revision, c.etag, c.last_modified, c.body_hash, c.item_count],
+        )?;
+        Ok(())
     }
 
     pub fn set_personal_feed_error(&self, id: &str, err: Option<&str>) -> Result<()> {
@@ -4006,10 +4065,11 @@ impl RssDb {
         );
 
         // 3. L2 Genuinely read articles (exclude bulk mark_all_read noise)
+        // 批量标为已读会留下大量相同时间，数到 4 条即可判断。
         const GENUINE_READ_WHERE: &str = "rs.article_id IS NOT NULL AND (
             EXISTS (SELECT 1 FROM study_pulse sp WHERE sp.item_id = a.id AND sp.seconds >= 12.0)
             OR EXISTS (SELECT 1 FROM behavior_events be WHERE be.item_id = a.id AND be.event_type IN ('read', 'dwell', 'open', 'bookmark', 'highlight'))
-            OR (SELECT COUNT(*) FROM read_state rs2 WHERE rs2.read_at = rs.read_at) <= 3
+            OR (SELECT COUNT(*) FROM (SELECT 1 FROM read_state rs2 WHERE rs2.read_at = rs.read_at LIMIT 4)) <= 3
         )";
         recall_pool(
             "",

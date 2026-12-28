@@ -1,13 +1,14 @@
 /**
  * [INPUT]: html_escape 解码去标签后的文本。article_media 解析附件、视频与响应式图片。wechat_mp 统一公众号链接。rss_xml 仅在标准解析失败时修复常见排版实体与未转义的 &。预览、订阅、刷新和简报共用 FeedBuffer，上限与入库一致。depends on reqwest::Client, roxmltree, sha2, regex, rss_db::{PersonalFeed, QiaomuSource, RssArticle}
  * [OUTPUT]: RSS、Atom 和 JSON Feed 1.0/1.1 保留独立条目编号、音频和首个可用视频。精选目录同步仅写源信息，未读数由路由在文章入库后查询。全文提取保留视频和封面。已读写入由 router 决定。exports Qiaomu RSS public API fetchers, RSS/Atom/JSON Feed parser, OpmlImportReport, bounded batch refresh, and OPML 2.0/URL-list importer/exporter
- * [POS]: 订阅和预览共用解析边界。仅对已知 XML 杂质做一次容错。RSS 预览只回填本机有效收藏，写入交给 rss_bookmarks。
+ * [POS]: 刷新全部时 8 路并行、同域名最多两路，公众号保持串行。未变化的订阅跳过下载或解析。订阅和预览共用解析边界。仅对已知 XML 杂质做一次容错。RSS 预览只回填本机有效收藏，写入交给 rss_bookmarks。
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
-use crate::rss_db::{default_qiaomu_subscribed, PersonalFeed, QiaomuSource, RssArticle, FEATURED_WECHAT_IDS};
+use crate::rss_db::{default_qiaomu_subscribed, FeedHttpCache, PersonalFeed, QiaomuSource, RssArticle, FEATURED_WECHAT_IDS};
 use crate::state::SipState;
 use crate::rss_xml::{FeedBuffer, ITEM_LIMIT};
 use anyhow::{anyhow, Result};
+use parking_lot::Mutex;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -1067,19 +1068,55 @@ fn discover_feed_url_from_html(base_url: &str, html: &str) -> Option<String> {
     None
 }
 
+const FEED_ACCEPT: &str =
+    "application/rss+xml, application/atom+xml, application/feed+json, application/xml, text/xml;q=0.9, */*;q=0.8";
+
 pub(crate) async fn fetch_feed_text(state: &SipState, url: &str) -> Result<String> {
     let resp = state
         .http()
         .get(url)
-        .header(
-            "Accept",
-            "application/rss+xml, application/atom+xml, application/feed+json, application/xml, text/xml;q=0.9, */*;q=0.8",
-        )
+        .header("Accept", FEED_ACCEPT)
         .send()
         .await
         .and_then(reqwest::Response::error_for_status)
         .map_err(reqwest::Error::without_url)?;
     read_feed_response(resp).await
+}
+
+/// 解析规则变化后须改动此值，让未变化的订阅重新解析一次。
+const FEED_PARSER_REVISION: &str = concat!(env!("CARGO_PKG_VERSION"), "+1");
+
+enum FeedFetch {
+    Unchanged(i64),
+    Body(String, FeedHttpCache),
+}
+
+/// 已知内容未变时跳过下载或解析。没有校验头的服务器按正文摘要判断。
+async fn fetch_feed_if_changed(state: &SipState, url: &str, known: Option<&FeedHttpCache>) -> Result<FeedFetch> {
+    let mut req = state.http().get(url).header("Accept", FEED_ACCEPT);
+    if let Some(known) = known {
+        if !known.etag.is_empty() {
+            req = req.header("If-None-Match", &known.etag);
+        }
+        if !known.last_modified.is_empty() {
+            req = req.header("If-Modified-Since", &known.last_modified);
+        }
+    }
+    let resp = req.send().await.map_err(reqwest::Error::without_url)?;
+    if let Some(known) = known.filter(|_| resp.status() == reqwest::StatusCode::NOT_MODIFIED) {
+        return Ok(FeedFetch::Unchanged(known.item_count));
+    }
+    let resp = resp.error_for_status().map_err(reqwest::Error::without_url)?;
+    let header = |name: &str| {
+        resp.headers().get(name).and_then(|v| v.to_str().ok()).unwrap_or("").to_string()
+    };
+    let (etag, last_modified) = (header("etag"), header("last-modified"));
+    let body = read_feed_response(resp).await?;
+    let body_hash = hex::encode(Sha256::digest(body.as_bytes()));
+    if let Some(known) = known.filter(|k| k.body_hash == body_hash) {
+        return Ok(FeedFetch::Unchanged(known.item_count));
+    }
+    Ok(FeedFetch::Body(body, FeedHttpCache { etag, last_modified, body_hash, item_count: 0 }))
 }
 
 pub(crate) async fn read_feed_response(mut resp: reqwest::Response) -> Result<String> {
@@ -1192,10 +1229,23 @@ pub async fn refresh_personal_feed(state: &SipState, feed_id: &str) -> Result<(u
     if crate::wechat_mp::is_wechat_mp_feed_url(&feed.url) {
         return crate::wechat_mp::refresh_wechat_feed(state, &feed).await;
     }
-    let fetched = fetch_feed_text(state, &feed.url).await
-        .and_then(|text| parse_feed_xml(&feed.id, &feed.url, &feed.title, &text));
-    let articles = match fetched {
-        Ok((_, _, articles)) => articles,
+    // 文章已被清空的订阅须完整拉取，不能沿用旧的校验信息。
+    let known = if feed.article_count > 0 {
+        state.rss_read().feed_http_cache(&feed.id, &feed.url, FEED_PARSER_REVISION)?
+    } else {
+        None
+    };
+    let fetched = match fetch_feed_if_changed(state, &feed.url, known.as_ref()).await {
+        Ok(FeedFetch::Unchanged(count)) => {
+            state.rss_db.lock().set_personal_feed_error(&feed.id, None)?;
+            return Ok((count as usize, 0));
+        }
+        Ok(FeedFetch::Body(text, cache)) => parse_feed_xml(&feed.id, &feed.url, &feed.title, &text)
+            .map(|(_, _, articles)| (articles, cache)),
+        Err(e) => Err(e),
+    };
+    let (articles, mut cache) = match fetched {
+        Ok(found) => found,
         Err(e) => {
             let msg = e.to_string();
             let _ = state.rss_db.lock().set_personal_feed_error(&feed.id, Some(&msg));
@@ -1204,6 +1254,9 @@ pub async fn refresh_personal_feed(state: &SipState, feed_id: &str) -> Result<(u
     };
     let mut db = state.rss_db.lock();
     let added = db.upsert_articles(&articles)?;
+    // 入库成功后才保存校验信息。中途失败时下次仍会完整拉取。
+    cache.item_count = articles.len() as i64;
+    db.save_feed_http_cache(&feed.id, &feed.url, FEED_PARSER_REVISION, &cache)?;
     db.set_personal_feed_error(&feed.id, None)?;
     Ok((articles.len(), added))
 }
@@ -1216,25 +1269,57 @@ pub async fn refresh_all_personal_feeds(state: &SipState) -> Result<(usize, usiz
         .into_iter()
         .filter(|f| f.feed_kind != "social")
         .collect();
-    let mut ok = 0usize;
-    let mut total_items = 0usize;
-    let mut total_added = 0usize;
     let now_ms = chrono::Utc::now().timestamp_millis();
-    for feed in feeds {
-        // Protect paid Dajiala balance during bulk "refresh all": skip wechat-mp:// feeds refreshed < 4h ago
-        if crate::wechat_mp::is_wechat_mp_feed_url(&feed.url)
-            && crate::wechat_mp::get_dajiala_credentials(state).is_some()
-            && now_ms.saturating_sub(feed.updated_at) < 4 * 3600 * 1000
-        {
-            continue;
+    let has_dajiala = crate::wechat_mp::get_dajiala_credentials(state).is_some();
+    let (wechat, web): (Vec<_>, Vec<_>) = feeds
+        .into_iter()
+        .partition(|f| crate::wechat_mp::is_wechat_mp_feed_url(&f.url));
+    // Protect paid Dajiala balance during bulk "refresh all": skip wechat-mp:// feeds refreshed < 4h ago
+    let wechat: Vec<String> = wechat
+        .into_iter()
+        .filter(|f| !has_dajiala || now_ms.saturating_sub(f.updated_at) >= 4 * 3600 * 1000)
+        .map(|f| f.id)
+        .collect();
+    let lanes = Mutex::new(refresh_lanes(web.into_iter().map(|f| (f.id, f.url))));
+    let totals = Mutex::new((0usize, 0usize, 0usize));
+    let run = |ids: Vec<String>| async {
+        for id in ids {
+            if let Ok((n, added)) = refresh_personal_feed(state, &id).await {
+                let mut t = totals.lock();
+                *t = (t.0 + 1, t.1 + n, t.2 + added);
+            }
         }
-        if let Ok((n, added)) = refresh_personal_feed(state, &feed.id).await {
-            ok += 1;
-            total_items += n;
-            total_added += added;
+    };
+    let worker = || async {
+        loop {
+            let Some(ids) = lanes.lock().pop() else { break };
+            run(ids).await;
         }
+    };
+    // 网页订阅 8 路并行，失效的源只占用自己的一路。公众号保持串行。
+    tokio::join!(
+        worker(), worker(), worker(), worker(), worker(), worker(), worker(), worker(),
+        run(wechat),
+    );
+    let done = *totals.lock();
+    Ok(done)
+}
+
+/// 按域名分组，每个域名最多两路，避免同时请求同一台服务器。最长的一路排在末尾，最先取出。
+fn refresh_lanes(feeds: impl Iterator<Item = (String, String)>) -> Vec<Vec<String>> {
+    let mut hosts: std::collections::BTreeMap<String, [Vec<String>; 2]> = Default::default();
+    for (id, url) in feeds {
+        let host = reqwest::Url::parse(&url)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+            .unwrap_or_default();
+        let pair = hosts.entry(host).or_default();
+        let lane = usize::from(pair[1].len() < pair[0].len());
+        pair[lane].push(id);
     }
-    Ok((ok, total_items, total_added))
+    let mut lanes: Vec<_> = hosts.into_values().flatten().filter(|lane| !lane.is_empty()).collect();
+    lanes.sort_by_key(Vec::len);
+    lanes
 }
 
 pub async fn refresh_personal_feed_ids(
@@ -1647,6 +1732,87 @@ pub fn export_opml_from_db(state: &SipState) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refresh_lanes_cap_each_host_and_keep_every_feed() {
+        let feeds = (0..5)
+            .map(|i| (format!("a{i}"), format!("https://A.test/{i}")))
+            .chain([("b".to_string(), "https://b.test/feed".to_string())]);
+        let lanes = refresh_lanes(feeds);
+        assert_eq!(lanes.iter().map(Vec::len).collect::<Vec<_>>(), [1, 2, 3]);
+        assert_eq!(lanes.iter().filter(|l| l[0].starts_with('a')).count(), 2);
+    }
+
+    #[test]
+    fn unchanged_feeds_skip_download_and_parsing_until_content_changes() -> Result<()> {
+        use std::io::{Read, Write};
+        use std::sync::Arc;
+        let dir = tempfile::tempdir()?;
+        let state = crate::test_state::make_test_state(dir.path());
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let base = format!("http://{}", listener.local_addr()?);
+        let title = Arc::new(Mutex::new("第一篇"));
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let (served, log) = (Arc::clone(&title), Arc::clone(&seen));
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let (mut request, mut buf) = (String::new(), [0u8; 2048]);
+                while !request.contains("\r\n\r\n") {
+                    match stream.read(&mut buf) {
+                        Ok(n) if n > 0 => request.push_str(&String::from_utf8_lossy(&buf[..n])),
+                        _ => break,
+                    }
+                }
+                let request = request.to_ascii_lowercase();
+                let title = *served.lock();
+                let etag = format!("\"{}\"", title.len());
+                let plain = request.starts_with("get /plain");
+                let status = if request.starts_with("get /gone") {
+                    "500 Error"
+                } else if !plain && request.contains(&format!("if-none-match: {etag}")) {
+                    "304 Not Modified"
+                } else {
+                    "200 OK"
+                };
+                log.lock().push(status[..3].to_string());
+                let body = if status.starts_with("200") {
+                    format!("<rss><channel><title>源</title><item><title>{title}</title><link>https://example.test/{}</link></item></channel></rss>", title.len())
+                } else {
+                    String::new()
+                };
+                let tag = if plain { String::new() } else { format!("ETag: {etag}\r\n") };
+                let _ = write!(stream, "HTTP/1.1 {status}\r\n{tag}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            }
+        });
+        for name in ["tagged", "plain", "gone"] {
+            state.rss_db.lock().upsert_personal_feed(&PersonalFeed {
+                id: format!("feed:{name}"),
+                title: name.into(),
+                url: format!("{base}/{name}"),
+                feed_kind: "rss".into(),
+                ..Default::default()
+            })?;
+        }
+        let refresh = |name: &str| state.rt.block_on(refresh_personal_feed(&state, &format!("feed:{name}")));
+        for name in ["tagged", "plain"] {
+            assert_eq!(refresh(name)?, (1, 1), "{name}");
+            assert_eq!(refresh(name)?, (1, 0), "{name}");
+        }
+        assert_eq!(*seen.lock(), ["200", "304", "200", "200"]);
+
+        // 一个源失败不影响其他源，也不会留下校验信息。
+        *title.lock() = "更新后的一篇";
+        assert_eq!(state.rt.block_on(refresh_all_personal_feeds(&state))?, (2, 2, 2));
+        let db = state.rss_db.lock();
+        assert!(db.get_personal_feed("feed:gone")?.unwrap().last_error.is_some());
+        let cached = |id: &str| db.feed_http_cache(id, &format!("{base}/{}", &id[5..]), FEED_PARSER_REVISION);
+        assert!(cached("feed:gone")?.is_none());
+        assert!(cached("feed:tagged")?.is_some());
+        assert!(db.feed_http_cache("feed:tagged", &format!("{base}/tagged"), "旧版本")?.is_none());
+        db.conn().execute("DELETE FROM personal_feeds WHERE id = 'feed:tagged'", [])?;
+        assert!(cached("feed:tagged")?.is_none());
+        Ok(())
+    }
 
     #[test]
     fn substack_entities_decode_before_summary_limit_and_media_fallback() -> Result<()> {

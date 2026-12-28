@@ -406,6 +406,8 @@ fn clear_route_caches() {
     crate::hlsproxy::clear_caches();
     crate::asr::streams::clear();
     crate::asr::reset_cookie_hint();
+    // 换了代理后，之前连不上的翻译服务可能已恢复。
+    crate::translate::clear_all_cooldowns();
 }
 
 pub fn set_proxy(proxy: &str) -> Result<()> {
@@ -446,8 +448,28 @@ fn ensure_system_state(force: bool) -> (reqwest::Client, SystemProxyConfig) {
         }
     }
 
+    // 同一时刻只让一个调用检测系统代理。其他调用先沿用现有客户端。
+    static DETECTING: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+    let _detecting = match DETECTING.try_lock() {
+        Some(guard) => guard,
+        None => {
+            if !force {
+                let st = CLIENT.read();
+                if let Some(ref client) = st.sys_client {
+                    return (client.clone(), st.sys_config.clone());
+                }
+            }
+            DETECTING.lock()
+        }
+    };
+
     let cfg = detect_system_proxy();
-    let new_client = build_system_client(&cfg);
+    // 代理没有变化时沿用客户端，保留连接池，也省去重新载入根证书。
+    let reused = {
+        let st = CLIENT.read();
+        st.sys_client.clone().filter(|_| st.sys_config == cfg)
+    };
+    let new_client = reused.unwrap_or_else(|| build_system_client(&cfg));
     let now = Instant::now();
 
     let (ret_client, ret_cfg, changed) = {

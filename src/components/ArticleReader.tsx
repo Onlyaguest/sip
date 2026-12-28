@@ -359,6 +359,9 @@ export interface ArticleKeys {
   cancelSelection(): boolean;
 }
 
+// 自动翻译前的停留时间。
+const AUTO_TRANSLATE_DWELL_MS = 350;
+
 export function ArticleReader(props: {
   registerKeys?: (keys: ArticleKeys) => () => void;
   hideSidebarToggle?: boolean;
@@ -1472,7 +1475,9 @@ export function ArticleReader(props: {
     const isCurrent = () => bilingualJob === job && activeArticle()?.id === targetId
       && bilingualMode() !== "orig" && isForeignBody();
     const options = { force, title: displayTitle(), author: socialMeta()?.author || art.sourceName };
-    void translateArticleBatches(
+    // 快速翻篇时不请求译文，停留片刻后才开始。手动刷新和重试立即执行。
+    const dwell = action === "auto" ? new Promise<void>((done) => setTimeout(done, AUTO_TRANSLATE_DWELL_MS)) : Promise.resolve();
+    void dwell.then(() => translateArticleBatches(
       missing,
       (batch) => sipApi.translateBilingualParagraphs(batch, options),
       isCurrent,
@@ -1485,7 +1490,7 @@ export function ArticleReader(props: {
           quotedZhMap.update((prev) => ({ ...prev, [qText]: nextMap[qText] }));
         }
       },
-    )
+    ))
       .then((translatedCount) => {
         if (!isCurrent()) return;
         const remainingCount = Math.max(0, missing.length - translatedCount);
@@ -1568,6 +1573,8 @@ export function ArticleReader(props: {
     if (!art) return;
     const mode = bilingualMode();
     void rawOriginalHtml();
+    // 正文还在加载时只有摘要，等正文到达后再翻译，避免重复请求。
+    if (articleLoading() && !art.contentHtml) return;
     if (mode === "orig" || !isForeignBody()) {
       bilingualJob = null;
       bilingualBusy.set(false);
