@@ -225,21 +225,33 @@ def check_restored(probe, previous, version, platform):
 def compare_windows_files(restored, candidate):
     # ZIP 的差分结果是 NSH 安装用的 tar。逐文件比较，禁止链接、额外文件或重复路径。
     with tarfile.open(restored, "r:") as actual, zipfile.ZipFile(candidate) as full:
-        pending = set(full.namelist())
+        names = full.namelist()
+        pending = set(names)
         require(len(pending) == len(full.infolist()) and "Sip/Sip.exe" in pending, "Windows ZIP 文件表异常")
+        explicit_dirs = {name for name in pending if name.endswith("/")}
+        pending_files = pending - explicit_dirs
+        allowed_dirs = set(explicit_dirs)
+        for name in pending:
+            parts = name.rstrip("/").split("/")[:-1]
+            prefix = ""
+            for part in parts:
+                prefix += part + "/"
+                allowed_dirs.add(prefix)
+        seen_dirs = set()
         for entry in actual:
             if entry.isdir():
                 directory = entry.name.rstrip("/") + "/"
-                require(directory in pending, "Windows 还原目录错误")
-                pending.remove(directory)
+                require(directory in allowed_dirs and directory not in seen_dirs, "Windows 还原目录错误")
+                seen_dirs.add(directory)
+                explicit_dirs.discard(directory)
                 continue
-            require(entry.isfile() and entry.name in pending, "Windows 还原路径错误或重复")
-            pending.remove(entry.name)
+            require(entry.isfile() and entry.name in pending_files, "Windows 还原路径错误或重复")
+            pending_files.remove(entry.name)
             with full.open(entry.name) as expected, actual.extractfile(entry) as got:
                 for chunk in iter(lambda: expected.read(1024 * 1024), b""):
                     require(chunk == got.read(len(chunk)), f"{entry.name} 还原内容与 ZIP 不同")
                 require(not got.read(1), "Windows 还原文件含额外数据")
-        require(not pending, "Windows 还原文件缺失")
+        require(not pending_files and not explicit_dirs, "Windows 还原文件缺失")
 
 
 def check_windows_restored(probe, previous, version, tmp):
