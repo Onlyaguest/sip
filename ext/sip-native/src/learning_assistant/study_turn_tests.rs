@@ -43,6 +43,7 @@ fn record_completed(state: &SipState, payload: &Value, answer: &str) -> Result<A
             picks: sources,
             refs: vec![],
             executed_tools: vec![],
+            pending_actions: vec![],
             diff_parts: vec![],
         },
         turn.as_ref(),

@@ -77,7 +77,9 @@ fn run_scripted_chat(
 ) -> (Result<Value>, Vec<Value>) {
     let seen = Arc::new(Mutex::new(Vec::<Value>::new()));
     let seen_clone = Arc::clone(&seen);
+    let st = Arc::clone(&state);
     let outcome = state.rt.block_on(async move {
+        let state = st;
         let server = TcpListener::bind("127.0.0.1:0").await?;
         let addr = server.local_addr()?;
         let cfg = json!({
@@ -123,7 +125,7 @@ fn run_scripted_chat(
 
         let res = tokio::time::timeout(Duration::from_secs(20), async {
             let server_task = tokio::spawn(serve);
-            let ask_res = ask_assistant(state, payload).await;
+            let ask_res = ask_assistant(&state, payload).await;
             let _ = server_task.abort();
             ask_res
         })
@@ -466,5 +468,234 @@ fn append_turn_persists_image_turn_with_monotonic_ids() -> Result<()> {
     assert_eq!(msgs2.len(), 4);
     assert!(msgs2[2].created_at > msgs2[1].created_at);
     assert!(msgs2[3].created_at > msgs2[2].created_at);
+    Ok(())
+}
+
+#[test]
+fn sip_find_tools_discovers_chinese_and_english_capabilities() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = Arc::new(make_test_state(dir.path()));
+
+    let epub = execute_assistant_tool(&state, "sip_find_tools", &json!({ "query": "导出 epub" }));
+    assert!(epub.ok);
+    let epub_names: Vec<&str> = epub.output["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(epub_names.contains(&"sip_export_epub"), "got {epub_names:?}");
+
+    let unsub = execute_assistant_tool(&state, "sip_find_tools", &json!({ "query": "退订" }));
+    assert!(unsub.ok);
+    let unsub_tools = unsub.output["tools"].as_array().unwrap();
+    let unsub_item = unsub_tools
+        .iter()
+        .find(|t| t["name"] == "sip_unsubscribe")
+        .expect("expected sip_unsubscribe in results");
+    assert_eq!(unsub_item["destructive"], true);
+}
+
+#[test]
+fn recommend_books_tool_returns_verified_pick_cards() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let state = Arc::new(make_test_state(dir.path()));
+    let (res, _) = run_scripted_chat(
+        &state,
+        &json!({
+            "question": "有没有关于自然和独处的经典书",
+            "providerId": "ollama",
+            "model": "fixture"
+        }),
+        vec![
+            r#"[SIP_TOOL] sip_recommend_books {"topic":"Walden","scope":"public","count":1}"#,
+            "我给你核验到了《瓦尔登湖》，适合慢慢读。",
+        ],
+    );
+    let val = res?;
+    let picks = val["message"]["picks"].as_array().unwrap();
+    assert_eq!(picks.len(), 1, "expected verified book card: {val}");
+    assert_eq!(picks[0]["id"], "gutenberg:205");
+    assert_eq!(picks[0]["reasonCode"], "book_advice");
+    Ok(())
+}
+
+#[test]
+fn native_openai_tool_calls_execute_and_synthesize() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let state = Arc::new(make_test_state(dir.path()));
+    seed_next_token_show(&state, true)?;
+
+    let seen = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let seen_clone = Arc::clone(&seen);
+    let st = Arc::clone(&state);
+    let outcome = state.rt.block_on(async move {
+        let state = st;
+        let server = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = server.local_addr()?;
+        let cfg = json!({
+            "providers": {
+                "ollama": {
+                    "baseUrl": format!("http://{addr}/v1"),
+                    "model": "fixture"
+                }
+            }
+        });
+        subcast_core::db::set_setting(&state.subcast.db.lock(), "app", &cfg.to_string())?;
+
+        let serve = async move {
+            for idx in 0..2 {
+                let (socket, _) = server.accept().await?;
+                let seen_req = Arc::clone(&seen_clone);
+                let service = service_fn(move |request: Request<Incoming>| {
+                    let seen_req = Arc::clone(&seen_req);
+                    async move {
+                        let body = request.into_body().collect().await?.to_bytes();
+                        let parsed: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                        seen_req.lock().unwrap().push(parsed);
+                        let resp_json = if idx == 0 {
+                            json!({
+                                "choices": [{
+                                    "message": {
+                                        "role": "assistant",
+                                        "content": "",
+                                        "tool_calls": [{
+                                            "id": "call_1",
+                                            "type": "function",
+                                            "function": {
+                                                "name": "sip_get_episode",
+                                                "arguments": "{\"id\":\"ep-nt-latest\",\"hydrate\":false}"
+                                            }
+                                        }]
+                                    },
+                                    "finish_reason": "tool_calls"
+                                }]
+                            })
+                        } else {
+                            json!({
+                                "choices": [{
+                                    "message": {
+                                        "role": "assistant",
+                                        "content": "这期播客的核心观点是工具轮次上限应该与最终答复解耦。"
+                                    },
+                                    "finish_reason": "stop"
+                                }]
+                            })
+                        };
+                        Ok::<_, anyhow::Error>(
+                            Response::builder()
+                                .header("content-type", "application/json")
+                                .body(Full::new(Bytes::from(resp_json.to_string())))?,
+                        )
+                    }
+                });
+                http1::Builder::new()
+                    .keep_alive(false)
+                    .serve_connection(TokioIo::new(socket), service)
+                    .await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        let payload = json!({
+            "question": "总结一下 ep-nt-latest",
+            "providerId": "ollama",
+            "model": "fixture"
+        });
+        let res = tokio::time::timeout(Duration::from_secs(20), async {
+            let server_task = tokio::spawn(serve);
+            let ask_res = ask_assistant(&state, &payload).await;
+            let _ = server_task.abort();
+            ask_res
+        })
+        .await;
+        match res {
+            Ok(inner) => inner,
+            Err(_) => Err(anyhow!("native tool mock chat timed out")),
+        }
+    })?;
+
+    assert!(outcome["answer"].as_str().unwrap().contains("工具轮次上限"));
+    let reqs = seen.lock().unwrap();
+    assert!(reqs[0]["tools"].as_array().is_some_and(|a| a.len() >= 10));
+    Ok(())
+}
+
+#[test]
+fn destructive_unsubscribe_waits_for_confirmation_then_executes() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let state = Arc::new(make_test_state(dir.path()));
+    let feed = crate::rss_db::PersonalFeed {
+        id: "feed-test-unsub".into(),
+        title: "测试订阅源".into(),
+        url: "https://example.invalid/feed.xml".into(),
+        group_name: String::new(),
+        site_url: Some("https://example.invalid".into()),
+        updated_at: 0,
+        last_error: None,
+        unread_count: 0,
+        feed_kind: "rss".into(),
+        platform: String::new(),
+        handle: String::new(),
+        avatar_url: None,
+        created_at: 0,
+        article_count: 0,
+        latest_published_ts: 0,
+    };
+    state.rss_db.lock().upsert_personal_feed(&feed)?;
+
+    let (res, _) = run_scripted_chat(
+        &state,
+        &json!({
+            "question": "帮我退订测试订阅源",
+            "providerId": "ollama",
+            "model": "fixture"
+        }),
+        vec![
+            Box::leak(
+                format!(
+                    "[SIP_TOOL] sip_unsubscribe {{\"id\":\"{}\"}}",
+                    feed.id
+                )
+                .into_boxed_str(),
+            ),
+            "退订需要你确认一下，请在下方卡片点击确认执行。",
+        ],
+    );
+    let val = res?;
+    let msg_id = val["message"]["id"].as_str().unwrap().to_string();
+    let pending = val["message"]["pendingActions"].as_array().unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0]["status"], "pending");
+    assert!(pending[0]["summary"].as_str().unwrap().contains("测试订阅源"));
+    let action_id = pending[0]["id"].as_str().unwrap().to_string();
+
+    // Feed MUST still exist before confirmation
+    assert!(state
+        .rss_db
+        .lock()
+        .list_personal_feeds()?
+        .iter()
+        .any(|f| f.id == feed.id));
+
+    // Confirm execution
+    let confirmed = state.rt.block_on(confirm_action(
+        &state,
+        &json!({
+            "messageId": msg_id,
+            "actionId": action_id,
+            "decision": "confirm"
+        }),
+    ))?;
+    assert_eq!(confirmed["ok"], true);
+    assert_eq!(confirmed["action"]["status"], "confirmed");
+    assert_eq!(confirmed["effects"]["refreshSubscriptions"], true);
+
+    // Feed is now removed
+    assert!(!state
+        .rss_db
+        .lock()
+        .list_personal_feeds()?
+        .iter()
+        .any(|f| f.id == feed.id));
     Ok(())
 }

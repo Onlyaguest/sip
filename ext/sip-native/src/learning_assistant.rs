@@ -29,7 +29,7 @@ pub use watch::xiaowai_watch;
 mod sessions;
 pub use sessions::switch_session;
 pub use recall::search_sessions;
-mod book_advice;
+pub(crate) mod book_advice;
 mod chat;
 mod continuity;
 mod dialogue;
@@ -50,7 +50,7 @@ mod teach_flow;
 mod tests;
 mod tools;
 
-pub use chat::ask_assistant;
+pub use chat::{ask_assistant, confirm_action};
 pub use heartbeat::run_heartbeat;
 pub use refs::{AssistantResourceRef, enrich_external_refs};
 use links::{
@@ -531,6 +531,20 @@ pub struct AssistantToolCall {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct PendingToolAction {
+    pub id: String,
+    pub tool: String,
+    pub label: String,
+    pub summary: String,
+    pub args: Value,
+    /// "pending" | "confirmed" | "cancelled" | "failed"
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_summary: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AssistantMessage {
     pub id: String,
     pub role: String,
@@ -552,6 +566,8 @@ pub struct AssistantMessage {
     pub refs: Vec<AssistantResourceRef>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_calls: Vec<AssistantToolCall>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_actions: Vec<PendingToolAction>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_diff: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

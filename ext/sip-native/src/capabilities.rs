@@ -354,6 +354,20 @@ fn schema_get_daily_briefing() -> Value {
     })
 }
 
+fn schema_recommend_books() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "topic": { "type": "string", "description": "Book title, author, or topic keyword (optional)" },
+            "scope": { "type": "string", "enum": ["all", "local", "public"], "default": "all", "description": "all = local shelf + public domain, local = local shelf only, public = public domain catalog only" },
+            "lang": { "type": "string", "description": "Optional language filter: zh | en | ja" },
+            "count": { "type": "integer", "default": 1, "minimum": 1, "maximum": 3 },
+            "ready_only": { "type": "boolean", "default": false, "description": "If true, return only immediately readable local unread/in-progress books" },
+            "private": { "type": "boolean", "default": false, "description": "If true, exclude personal bookshelf and WeRead excerpts" }
+        }
+    })
+}
+
 fn schema_get_recommendations() -> Value {
     json!({
         "type": "object",
@@ -979,6 +993,18 @@ static CAPABILITIES: &[CapabilitySpec] = &[
         output_schema: schema_generic_object_output,
     },
     CapabilitySpec {
+        name: "sip_recommend_books",
+        title: "Recommend Books",
+        route: "/assistant/recommend-books",
+        access: CapabilityAccess::Read,
+        destructive_hint: false,
+        idempotent_hint: true,
+        open_world_hint: false,
+        description: "Verify and recommend books from the local bookshelf, WeRead excerpts (when privacy allows), and bundled public-domain picks without inventing IDs or sending private notes externally.",
+        input_schema: schema_recommend_books,
+        output_schema: schema_generic_object_output,
+    },
+    CapabilitySpec {
         name: "sip_get_recommendations",
         title: "Get For-You Recommendations",
         route: "/recommend/feed",
@@ -1407,6 +1433,7 @@ pub fn execute_capability(
         "sip_list_vocab" => mcp_handlers::handle_list_vocab(state, args),
         "sip_lookup_word" => mcp_handlers::handle_lookup_word(state, args),
         "sip_get_daily_briefing" => mcp_handlers::handle_get_daily_briefing(state, args),
+        "sip_recommend_books" => crate::learning_assistant::book_advice::recommend_books_tool(state, args),
         "sip_get_recommendations" => mcp_handlers::handle_get_recommendations(state, args),
         "sip_get_learning_stats" => mcp_handlers::handle_get_learning_stats(state, args),
         "sip_run_diagnostics" => mcp_handlers::handle_run_diagnostics(state, args),
@@ -1453,8 +1480,8 @@ mod tests {
         let ro = mcp_tools_schema(false);
         let all_arr = all.as_array().unwrap();
         let ro_arr = ro.as_array().unwrap();
-        assert_eq!(all_arr.len(), 45);
-        assert_eq!(ro_arr.len(), 22);
+        assert_eq!(all_arr.len(), 46);
+        assert_eq!(ro_arr.len(), 23);
         for t in all_arr {
             assert!(t["title"].is_string());
             assert!(t["outputSchema"].is_object());

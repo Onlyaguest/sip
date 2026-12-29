@@ -2739,6 +2739,16 @@ export interface AssistantToolCall {
   summary: string;
 }
 
+export interface PendingToolAction {
+  id: string;
+  tool: string;
+  label: string;
+  summary: string;
+  args: Record<string, unknown>;
+  status: "pending" | "confirmed" | "cancelled" | "failed" | string;
+  resultSummary?: string | null;
+}
+
 export interface AssistantAskEffects {
   settingsPatch?: Partial<SipSettings> | null;
   refreshSubscriptions?: boolean;
@@ -2797,6 +2807,7 @@ export interface AssistantMessage {
   picks?: AssistantPickCard[];
   refs?: AssistantResourceRef[];
   toolCalls?: AssistantToolCall[];
+  pendingActions?: PendingToolAction[];
   memorySources?: AssistantMemorySource[];
   memoryDiff?: string | null;
   unread?: boolean;

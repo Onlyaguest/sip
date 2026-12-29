@@ -3190,6 +3190,62 @@ pub async fn llm_chat_with_images(
     }
 }
 
+pub async fn llm_chat_with_tools(
+    ctx: &CoreCtx,
+    request_id: &str,
+    provider: &llm::Provider,
+    system: &str,
+    messages: &[llm::Message],
+    tools: &[llm::ToolDefinition],
+    max_tokens: Option<u32>,
+    quick: Option<bool>,
+    sink: &dyn ProgressSink,
+) -> Result<llm::ToolChatOutcome> {
+    if provider.protocol == "cli" || tools.is_empty() {
+        let text = llm_chat(ctx, request_id, provider, system, messages, max_tokens, None, quick, sink).await?;
+        return Ok(llm::ToolChatOutcome {
+            text,
+            tool_calls: Vec::new(),
+            used_native_tools: false,
+        });
+    }
+    let cancel = ctx.job(request_id);
+    let _job_cleanup = JobCleanup {
+        ctx,
+        id: request_id.to_string(),
+        cancel: cancel.clone(),
+    };
+    let rid = request_id.to_string();
+    let provider_effort = provider
+        .effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|e| !e.is_empty() && !matches!(*e, "auto" | "default"));
+    let mode = provider_effort.unwrap_or_else(|| if quick.unwrap_or(false) { "off" } else { "auto" });
+    llm::chat_with_tools(
+        provider,
+        system,
+        messages,
+        tools,
+        max_tokens.unwrap_or(8000),
+        mode,
+        &cancel,
+        |d| {
+            sink.emit(ProgressEvent::LlmDelta {
+                request_id: rid.clone(),
+                delta: d.to_string(),
+            });
+        },
+        |t| {
+            sink.emit(ProgressEvent::LlmThinkingDelta {
+                request_id: rid.clone(),
+                delta: t.to_string(),
+            });
+        },
+    )
+    .await
+}
+
 fn flatten(messages: &[llm::Message]) -> String {
     if messages.len() == 1 {
         return messages[0].content.clone();

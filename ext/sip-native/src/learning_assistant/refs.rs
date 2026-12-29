@@ -1521,6 +1521,7 @@ mod tests {
             picks: Vec::new(),
             refs: Vec::new(),
             tool_calls: Vec::new(),
+            pending_actions: Vec::new(),
             memory_diff: None,
         memory_sources: None,
             unread: false,

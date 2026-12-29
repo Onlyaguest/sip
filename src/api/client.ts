@@ -3068,6 +3068,18 @@ export const sipApi = {
       effects?: AssistantAskEffects;
     }>("/assistant/ask", payload),
 
+  confirmAssistantAction: (payload: {
+    messageId: string;
+    actionId: string;
+    decision: "confirm" | "cancel";
+  }) =>
+    rpc<{
+      ok: boolean;
+      action: import("../types").PendingToolAction;
+      messages: AssistantMessage[];
+      effects?: AssistantAskEffects;
+    }>("/assistant/confirm-action", payload),
+
   enrichAssistantRefs: (urls: string[]) =>
     rpc<{
       items: Record<

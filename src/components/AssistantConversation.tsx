@@ -7,7 +7,7 @@
 import { Clipboard, computed, Image, openUrl, signal, Text, View, type JSX, type ViewRef } from "nsh";
 import type { TextViewSelectionEvent } from "nsh/base";
 import { AssistantBookCard } from "./AssistantBookCard";
-import { assistantConfig, type AssistantChatRow, assistantSessionId, activeAssistantPersona, assistantBusy, assistantHeartbeatBusy, assistantMessages, assistantNextStep, assistantStatusText, assistantStreamMessageId, assistantStreamText, refreshAssistantNextStep } from "../store/assistant";
+import { assistantConfig, type AssistantChatRow, assistantSessionId, activeAssistantPersona, assistantBusy, assistantHeartbeatBusy, assistantMessages, assistantNextStep, assistantStatusText, assistantStreamMessageId, assistantStreamText, refreshAssistantNextStep, resolveAssistantPendingAction } from "../store/assistant";
 import { companionPrefs, episodes, notify, openAiProviderSettings, sipSettings } from "../store/appStore";
 import { sendKeyOf } from "../utils/threadLedger";
 import { classifyAiError } from "../utils/aiErrorAction";
@@ -562,6 +562,86 @@ export function AssistantConversation(props: {
               onOpenRef={(ref) => props.onOpenRef?.(ref)}
               onPlayRef={(ref) => props.onPlayRef?.(ref)}
             />
+          </If>
+          <If when={Boolean(msg.pendingActions?.length)}>
+            <View class="gap-2 pt-0.5">
+              {(msg.pendingActions ?? []).map((action) => {
+                const busyKey = `${msg.id}:${action.id}`;
+                const acting = signal<"confirm" | "cancel" | null>(null);
+                const run = async (decision: "confirm" | "cancel") => {
+                  if (acting()) return;
+                  acting.set(decision);
+                  try {
+                    await resolveAssistantPendingAction(msg.id, action.id, decision);
+                  } finally {
+                    acting.set(null);
+                  }
+                };
+                return (
+                  <View
+                    testID={`assistant-pending-action-${busyKey}`}
+                    class="rounded-xl border border-border bg-secondary/45 px-3.5 py-2.5 gap-2"
+                  >
+                    <View class="gap-0.5">
+                      <View class="flex-row items-center gap-1.5">
+                        <Text class="text-[11px] font-semibold text-muted-foreground">
+                          {t("assistant.pendingActionTitle")}
+                        </Text>
+                        <Text class="text-[11px] text-muted-foreground">· {action.label}</Text>
+                      </View>
+                      <Text class="text-[13px] font-medium leading-[19px] text-foreground">
+                        {action.summary}
+                      </Text>
+                    </View>
+                    <If
+                      when={action.status === "pending"}
+                      else={
+                        <View class="flex-row items-center gap-1.5">
+                          <If when={action.status === "confirmed"}>
+                            <Ico icon={Check} size={12} class="text-emerald-600 dark:text-emerald-400" />
+                          </If>
+                          <Text
+                            class={
+                              action.status === "failed"
+                                ? "text-[12px] text-red-600 dark:text-red-400"
+                                : "text-[12px] text-muted-foreground"
+                            }
+                          >
+                            {action.status === "confirmed"
+                              ? t("assistant.pendingActionDone", { summary: action.resultSummary || action.label })
+                              : action.status === "cancelled"
+                                ? t("assistant.pendingActionCancelled")
+                                : t("assistant.pendingActionFailed", { summary: action.resultSummary || "" })}
+                          </Text>
+                        </View>
+                      }
+                    >
+                      <View class="flex-row items-center justify-end gap-2">
+                        <SipButton
+                          testID={`assistant-action-cancel-${action.id}`}
+                          size="xs"
+                          variant="secondary"
+                          loading={() => acting() === "cancel"}
+                          disabled={() => Boolean(acting())}
+                          label={() => t("assistant.pendingActionCancel")}
+                          onPress={() => void run("cancel")}
+                        />
+                        <SipButton
+                          testID={`assistant-action-confirm-${action.id}`}
+                          size="xs"
+                          variant="primary"
+                          loading={() => acting() === "confirm"}
+                          loadingLabel={t("assistant.pendingActionConfirming")}
+                          disabled={() => Boolean(acting())}
+                          label={() => t("assistant.pendingActionConfirm")}
+                          onPress={() => void run("confirm")}
+                        />
+                      </View>
+                    </If>
+                  </View>
+                );
+              })}
+            </View>
           </If>
           <If when={Boolean(picks?.length)}>
             <View class="gap-2 pt-0.5">

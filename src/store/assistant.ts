@@ -722,7 +722,10 @@ async function sendAssistantTurn(q: string, intent?: AssistantIntent, previous?:
     const cfg = assistantConfig();
     const locked = () => assistantConfig().learningHistoryEnabled === false ||
       !!assistantConfig().privateSessions?.includes(assistantSessionId());
-    const plan = intent ? undefined : advicePlan(q, rows, assistantSessionId(), locked(), highlightId);
+    const hasChatModel = Boolean(resolvedAssistantModel().providerId.trim());
+    const plan = intent || (hasChatModel && !highlightId)
+      ? undefined
+      : advicePlan(q, rows, assistantSessionId(), locked(), highlightId);
     const bookAdvice = plan ? await plan : undefined;
     if (activeTurn !== turn) return;
     if (bookAdvice && (bookAdvice.session !== assistantSessionId() || (cfg !== assistantConfig() && locked() && !bookAdvice.private))) {
@@ -1028,4 +1031,34 @@ export function startAssistantHeartbeatLoop(): () => void {
       heartbeatTimer = null;
     }
   };
+}
+
+export async function resolveAssistantPendingAction(
+  messageId: string,
+  actionId: string,
+  decision: "confirm" | "cancel",
+): Promise<boolean> {
+  try {
+    const res = await sipApi.confirmAssistantAction({ messageId, actionId, decision });
+    ++historyRevision;
+    mergeMessages(res.messages, undefined, Date.now());
+    if (res.effects) {
+      if (res.effects.settingsPatch) void reloadSettings();
+      if (res.effects.refreshSubscriptions) void bootstrapApp();
+      if (res.effects.refreshBooks) void reloadBooks();
+      if (res.effects.refreshHighlights) void loadHighlights();
+    }
+    if (decision === "cancel") {
+      notify(t("assistant.pendingActionCancelled"));
+    } else if (res.ok) {
+      notify(t("assistant.pendingActionDone", { summary: res.action.resultSummary || res.action.label }));
+    } else {
+      notify(t("assistant.pendingActionFailed", { summary: res.action.resultSummary || "" }), "error");
+    }
+    return res.ok;
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    notify(t("assistant.pendingActionFailed", { summary: msg }), "error");
+    return false;
+  }
 }

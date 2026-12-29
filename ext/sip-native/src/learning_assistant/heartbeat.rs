@@ -737,6 +737,7 @@ pub async fn run_heartbeat(state: &SipState, payload: &Value) -> Result<Value> {
         picks,
         refs,
         tool_calls: Vec::new(),
+        pending_actions: Vec::new(),
         memory_diff: None,
         memory_sources: Some(memory_sources),
         unread: !force,

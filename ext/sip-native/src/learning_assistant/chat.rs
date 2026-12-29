@@ -3,21 +3,21 @@
 //! [POS]: 个人回顾只用选中的材料。需要检索或统计时保留工具。只提交仍然有效的回答。工具执行和模型请求期间不持有会话锁。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 use super::{
-    AssistantMessage, AssistantToolCall, SipState, assistant_activity, atomic_write,
-    begin_assistant_chat, display_model_name, ensure_heartbeat_md, heartbeat_md_path, load_config,
-    load_messages, normalize_assistant_markdown_links, picks, resolve_persona, save_config,
-    save_messages, sip_open_link, truncate_chars, user_md_path,
+    AssistantMessage, AssistantToolCall, PendingToolAction, SipState, assistant_activity,
+    atomic_write, begin_assistant_chat, display_model_name, ensure_heartbeat_md, heartbeat_md_path,
+    load_config, load_messages, normalize_assistant_markdown_links, picks, resolve_persona,
+    save_config, save_messages, sip_open_link, truncate_chars, user_md_path,
 };
 use super::{
-    continuity,
-    dialogue::{self, detect_recommend_intent},
-    guided,
+    continuity, dialogue, guided,
     profile::{append_markdown_section, extract_memory_update, merge_user_md, split_user_md},
     recall::{self, Source},
     refs, structured_ui,
     tools::{
-        annotate_tool_output_sip_links, canonical_tool_call_key, execute_assistant_tool,
-        extract_tool_calls, format_tool_output_for_llm, is_write_tool, tool_display_label,
+        annotate_tool_output_sip_links, build_core_tools_guide, canonical_tool_call_key,
+        core_tool_definitions, destructive_confirmation_summary, execute_assistant_tool,
+        extract_tool_calls, format_tool_output_for_llm, is_write_tool, tool_definitions_for_names,
+        tool_display_label,
     },
 };
 use anyhow::{Result, anyhow};
@@ -78,47 +78,19 @@ fn format_brain_context(state: &SipState, query: &str, ledger: &mut refs::RefLed
 }
 
 const SIP_PRODUCT_AND_TOOLS_GUIDE: &str = r#"【Sip（细品）产品能力手册】
-你是 Sip（细品）的学习助理。以下能力供读者需要时使用。
+你是 Sip（细品）的学习助理，也是整个产品的自然语言总控台。以下能力供读者需要时自主推理选用：
 - 外观与阅读设置：5 套主题（frost-amber 霜银琥珀 / pure-ink 素纸纯墨 / cloud-indigo 云石深靛 / bone-seal 骨瓷朱印 / celadon-rain 雨霁天青）、浅深色模式（system / light / dark）、字体字号行高、侧栏模块开关、双语阅读模式与顺序、字幕显示模式与顺序、界面语言。
 - 订阅与社交生态：RSS/Atom 博客、精选栏目、播客/YouTube/B站/TED/小宇宙节目、X/知乎/即刻/微博/小红书/Reddit/微信公众号/Bluesky/GitHub、本地 Obsidian 文件夹、微信读书同步。
 - 知识与输出：电子书架（EPUB/PDF/TXT）、划线笔记、FSRS 生词本、离线词典、每日简报、跨模态检索、网页/社交动态剪藏、EPUB 导出、Kindle/Anki/Obsidian 导出、WebDAV 多端同步、心跳与分层记忆（USER.md / MEMORY.md / HEARTBEAT.md / memory/*.md）。
 
-【工具调用协议（重要）】
-仅在读者的请求确实需要时调用工具。读者分享感受时，别擅自搜索、订阅、改设置或写档案。工具执行结果以实际回执为准。调用时只输出指令：
-[SIP_TOOL] <工具名> <单行JSON参数>
-需要调用工具时，直接输出 [SIP_TOOL] 指令，不要先写「好的我先帮你查一下」或提前输出草稿正文；工具返回后再一次性给出完整答复。
-问某档播客、某篇文章或某本书讲了什么时：先列表/检索拿到 `id`，紧接着调用 `sip_get_episode` 或 `sip_get_document` 读取导读、字幕或正文后再总结；若返回 `contentStatus: "no_transcript_or_guide_yet"`，直接基于节目简介总结并说明尚未转写字幕，不要反复搜索。同一工具和相同参数不要重复调用；拿到足够信息后立刻用自然语言作答。
-
-常用工具：
-- sip_get_settings {} —— 读取当前 Sip 全部设置、心跳参数与账号快照
-- sip_update_settings {"themeId":"bone-seal","colorMode":"dark","fontSize":18,"bilingualDefaultMode":"bilingual","showWalk":true,"heartbeatEnabled":true,"quietHoursStart":23} —— 直接修改并实时应用设置
-- sip_list_subscriptions {} —— 列出所有已订阅 RSS/社交账号、播客视频节目、Obsidian 文件夹和分组
-- sip_subscribe {"input":"https://... 或账号/关键词"} —— 订阅任意 RSS/播客/YouTube/B站/社交账号
-- sip_unsubscribe {"id":"..."} —— 退订来源
-- sip_discover_web {"platform":"...","target":"content|creators|auto","query":"..."} —— 跨平台实时搜索发现（务必按读者提到的平台填 platform，不要把平台名写进 query 里空传 all；找笔记/帖子/文章/论文用 target:"content"，找博主/频道用 target:"creators"，不确定用 "auto"）
-- sip_preview_source {"input":"..."} —— 预览订阅源
-- sip_refresh_feeds {} —— 刷新订阅内容
-- sip_search_knowledge {"query":"..."} —— 检索用户全部划线、文章、播客字幕、书籍和笔记
-- sip_list_articles {"query":"关键词","only_unread":false,"limit":10} —— 列出或检索文章
-- sip_list_shows {"query":"..."} —— 列出已订阅播客/视频节目
-- sip_list_episodes {"show_query":"节目名关键词","limit":10} —— 按节目名或全库列出播客/视频单集
-- sip_get_episode {"id":"..."} —— 读取单集字幕/导读/精读
-- sip_get_document {"id":"..."} —— 读取文章、笔记、单集或书籍的正文详情
-- sip_list_books {"query":"书名或作者"} —— 列出电子书与进度
-- sip_list_highlights {"limit":15} —— 列出划线与笔记
-- sip_add_highlight {"source_title":"...","quote_orig":"...","note":"..."} —— 新增笔记
-- sip_save_url {"url":"https://..."} —— 剪藏网页
-- sip_clip_social {"url":"https://..."} —— 剪藏社交帖子/HN 讨论
-- sip_get_daily_briefing {} —— 读取今日简报
-- sip_get_recommendations {"limit":8} —— 获取个性化推荐
-- sip_get_learning_stats {} —— 读取跨模态学习统计
-- sip_research {"topic":"..."} —— 仅用公开关键词跨平台调研。限定本机时只用 sip_search_knowledge。按实际命中列出处，区分来源受限与没有匹配资料。
-- sip_fetch_content {"target":"..."} —— 抓取任意链接/单集/文章详情
-- sip_lookup_word {"word":"..."} —— 离线词典查词
-- sip_add_vocab {"word":"...","meaning":"..."} —— 加入生词本
-- sip_trigger_sync {} —— 触发多端同步
-- sip_generate_image {"prompt":"详细的中文或英文画面描述","aspectRatio":"1:1|16:9|3:4|4:3|9:16","style":"auto|swiss_editorial|apple_bento|nyt_data|isometric_tech|dark_keynote|blueprint|risograph|clean_sketchnote"} —— 直接调用 Sip 后台已配置的生图引擎（含本机 Codex CLI / Seedream / Gemini / OpenAI / 自定义生图接口）生成图片并内联展示；当读者要求画图、配图、出图或基于提示词直接生成图片时调用此工具
-- sip_update_user_profile {"append":"一句话读者档案线索"} —— 更新 USER.md 档案"#;
+【工具调用纪律（重要）】
+仅在读者的请求确实需要时调用工具。读者分享感受时，别擅自搜索、订阅、改设置或写档案。工具执行结果以实际回执为准。
+- 如果模型原生支持 function calling，直接调用对应工具；否则仅输出单行指令：`[SIP_TOOL] <工具名> <单行JSON参数>`，不要先写「好的我先帮你查一下」或草稿正文；工具返回后再一次性给出完整答复。
+- 问某档播客、某篇文章或某本书讲了什么时：先列表/检索拿到 `id`，紧接着调用 `sip_get_episode` 或 `sip_get_document` 读取导读、字幕或正文后再总结；若返回 `contentStatus: "no_transcript_or_guide_yet"`，直接基于节目简介总结并说明尚未转写字幕。
+- 找书、荐书时优先调用 `sip_recommend_books`（纯本地核验书架/微信摘录/公版书库，不编造书号）；找文章/播客推荐时优先调用 `sip_get_recommendations`。
+- 核心工具之外的产品能力（退订、分组、标已读/收藏、下载电子书、播客导读、导出 EPUB/Obsidian、生词复习、翻译、生成卡片、流水线、同步、诊断等），先调用 `sip_find_tools` 获取精确参数，再执行对应工具。
+- 破坏性写操作（退订、删除笔记、提交反馈等）会自动暂停并向用户展示确认卡片；收到 `pending_user_confirmation` 回执后，简洁告知用户点击确认即可，禁止重复调用。
+- 同一工具和相同参数不要重复调用；拿到足够信息后立刻用自然语言作答。"#;
 
 struct CompletedTurn {
     memory_sources: Vec<Source>,
@@ -128,6 +100,7 @@ struct CompletedTurn {
     picks: Vec<super::AssistantPickCard>,
     refs: Vec<super::AssistantResourceRef>,
     executed_tools: Vec<AssistantToolCall>,
+    pending_actions: Vec<PendingToolAction>,
     diff_parts: Vec<String>,
 }
 
@@ -155,6 +128,7 @@ fn save_turn(
         picks,
         refs,
         executed_tools,
+        pending_actions,
         diff_parts,
     } = result;
 
@@ -171,6 +145,7 @@ fn save_turn(
         picks: Vec::new(),
         refs: Vec::new(),
         tool_calls: Vec::new(),
+        pending_actions: Vec::new(),
         memory_diff: None,
         memory_sources: None,
         unread: false,
@@ -200,6 +175,7 @@ fn save_turn(
         picks,
         refs,
         tool_calls: executed_tools,
+        pending_actions,
         memory_sources: Some(memory_sources),
         memory_diff: if diff_parts.is_empty() {
             None
@@ -349,26 +325,7 @@ fn conversation(
     let history_enabled = config.learning_history_enabled;
     let mut memory_sources = Vec::new();
     let mut ledger = refs::RefLedger::default();
-    let (picks, max_picks) = if teach_active {
-        (Vec::new(), 0)
-    } else if let Some(kind_filter) = detect_recommend_intent(question) {
-        let seed = chrono::Utc::now().timestamp() as u64;
-        let budget = picks::time_budget(question);
-        let max_picks = if budget.is_some() || !dialogue::wants_multiple_picks(question) {
-            1
-        } else {
-            3
-        };
-        let fetch_count = if budget.is_some() { 1 } else { 3 };
-        let mut candidates =
-            picks::recommend(state, &messages, kind_filter, fetch_count, budget, seed);
-        if let Some(topic) = dialogue::topic_query(question) {
-            candidates.retain(|card| dialogue::card_matches_topic(card, &topic));
-        }
-        (candidates, max_picks)
-    } else {
-        (Vec::new(), 0)
-    };
+    let (picks, max_picks): (Vec<super::AssistantPickCard>, usize) = (Vec::new(), 0);
 
     let now = chrono::Local::now();
     let history = if history_enabled && !picks.is_empty() && !continuity::refuses(question) {
@@ -415,6 +372,7 @@ fn conversation(
         dialogue::COMPANION.to_owned(),
         voice.to_owned(),
         SIP_PRODUCT_AND_TOOLS_GUIDE.to_string(),
+        build_core_tools_guide(),
         live_search_capability_guide(state),
         format!("默认用{}答复。读者指定回复语言时依其要求。保留原文引语、专名和链接。", language),
         "输出格式硬性要求：\n1. 若需要调用工具，仅输出 [SIP_TOOL] 行；无需调用工具时直接输出自然的 Markdown 正文，严禁把回复包在 JSON 对象（如 {\"reply\": ...}）或代码块中，不使用 emoji。对话界面偏窄，常规总结、分点与反驳优先用段落、小标题或编号/要点列表，不要使用 Markdown 表格（除非读者明确要求表格）。\n2. 凡是推荐或提及任何具体文章、订阅源/公众号、播客/视频、社交账号或电子书时，必须把标题写成可点击的 Markdown 链接：优先直接使用上下文或工具结果提供的 sipLink（`sip://open/...` 或 `sip://preview/...`）；引用已订阅播客/音频单集的时间戳时（对应 `sip://open/media/<id>`），请把时间戳写成可点击的 `[11:48](sip://play/media/<id>?t=708)`（区间如 `[05:12–20:32](sip://play/media/<id>?t=312)`，参数 `t` 取起始秒数），方便读者在当前页原地试听；绝不要直接输出原始 `.xml` / RSS / Atom / `wechat2rss` 订阅地址作为链接，不要只写纯文本书名号，也绝不要编造上下文里不存在的链接。\n3. 若用户明确要求记住长期偏好，请在最终回复最后单独起一行写：[SIP_MEMORY_ADD] 一句话偏好\n4. 若用户明确要求修改心跳或总结规则，请在最终回复最后单独起一行写：[SIP_HEARTBEAT_ADD] 一句话规则\n5. 若读者明确要你记下身份、行业或长期兴趣，请在最终回复最后单独起一行写：[SIP_USER_ADD] 一句话档案".to_string(),
@@ -718,6 +676,7 @@ pub async fn ask_assistant(state: &Arc<SipState>, payload: &Value) -> Result<Val
                 picks,
                 refs: quick_refs,
                 executed_tools: vec![],
+                pending_actions: vec![],
                 diff_parts: vec![],
             },
             None,
@@ -797,6 +756,13 @@ pub async fn ask_assistant(state: &Arc<SipState>, payload: &Value) -> Result<Val
     let predict = !teach_active && prediction::prepare(&mut system, payload);
     let mut next = None;
     let mut executed_tools: Vec<AssistantToolCall> = Vec::new();
+    let mut pending_actions: Vec<PendingToolAction> = Vec::new();
+    let mut tool_picks: Vec<super::AssistantPickCard> = Vec::new();
+    let mut active_native_tools = if allow_actions && !studying {
+        core_tool_definitions()
+    } else {
+        Vec::new()
+    };
     let mut settings_patch_accum = serde_json::Map::new();
     let mut refresh_subscriptions = false;
     let mut refresh_books = false;
@@ -824,21 +790,31 @@ pub async fn ask_assistant(state: &Arc<SipState>, payload: &Value) -> Result<Val
         }
         let req_id = format!("{stream_key_label}:r{round}");
         let max_tokens = if teach_active { 2400 } else { 1800 };
-        let answer_res = tokio::select! {
+        let tool_outcome = tokio::select! {
             biased;
             _ = request.cancelled() => Err(anyhow!("这次助理请求已取消")),
-            outcome = ops::llm_chat(
+            outcome = ops::llm_chat_with_tools(
                 &state.subcast, &req_id, &resolved.provider, &system, &llm_msgs,
-                Some(max_tokens), None, studying.then_some(true), &sink,
+                &active_native_tools, Some(max_tokens), studying.then_some(true), &sink,
             ) => outcome,
-        };
+        }?;
         request.require_active()?;
-        let (round_text, candidate) = prediction::separate(&answer_res?);
-        if predict && round_text.trim().is_empty() && executed_tools.is_empty() {
+        let (round_text, candidate) = prediction::separate(&tool_outcome.text);
+        if predict
+            && round_text.trim().is_empty()
+            && tool_outcome.tool_calls.is_empty()
+            && executed_tools.is_empty()
+        {
             return Err(anyhow!("本次助理没有返回正文"));
         }
-        let calls = if !allow_actions {
+        let calls: Vec<(String, Value)> = if !allow_actions {
             Vec::new()
+        } else if !tool_outcome.tool_calls.is_empty() {
+            tool_outcome
+                .tool_calls
+                .into_iter()
+                .map(|tc| (tc.name, tc.arguments))
+                .collect()
         } else {
             extract_tool_calls(&round_text)
         };
@@ -866,6 +842,7 @@ pub async fn ask_assistant(state: &Arc<SipState>, payload: &Value) -> Result<Val
         }
 
         let mut tool_results_text = Vec::new();
+        let mut assistant_tool_echo = Vec::new();
         for (tool_name, tool_args) in calls.into_iter().take(4) {
             request.require_active()?;
             let call_key = canonical_tool_call_key(&tool_name, &tool_args);
@@ -875,7 +852,46 @@ pub async fn ask_assistant(state: &Arc<SipState>, payload: &Value) -> Result<Val
                 ));
                 continue;
             }
+            assistant_tool_echo.push(format!(
+                "[SIP_TOOL] {tool_name} {}",
+                serde_json::to_string(&tool_args).unwrap_or_else(|_| "{}".to_string())
+            ));
             let label = tool_display_label(&tool_name);
+            if let Some(confirm_summary) =
+                destructive_confirmation_summary(state, &tool_name, &tool_args)
+            {
+                let action_id = format!(
+                    "act-{}-{}",
+                    chrono::Utc::now().timestamp_millis(),
+                    pending_actions.len()
+                );
+                pending_actions.push(PendingToolAction {
+                    id: action_id.clone(),
+                    tool: tool_name.clone(),
+                    label: label.clone(),
+                    summary: confirm_summary.clone(),
+                    args: tool_args.clone(),
+                    status: "pending".to_string(),
+                    result_summary: None,
+                });
+                executed_tools.push(AssistantToolCall {
+                    tool: tool_name.clone(),
+                    label,
+                    ok: true,
+                    summary: "等待用户确认".to_string(),
+                });
+                let pending_out = json!({
+                    "status": "pending_user_confirmation",
+                    "actionId": action_id,
+                    "summary": confirm_summary,
+                    "note": "该操作属于不可逆写操作，已在客户端展示内联确认卡片等待用户点击确认。请简洁告知用户将要执行的操作并请他点击确认，不要重复调用该工具。"
+                });
+                tool_results_text.push(format!(
+                    "【工具 {tool_name} 返回结果】\n{}",
+                    serde_json::to_string(&pending_out).unwrap_or_default()
+                ));
+                continue;
+            }
             if tool_name == "sip_generate_image" {
                 if let Some(k) = stream_key {
                     state
@@ -1034,15 +1050,115 @@ pub async fn ask_assistant(state: &Arc<SipState>, payload: &Value) -> Result<Val
                 summary: outcome.summary,
             });
             let mut output_for_llm = outcome.output;
+            if outcome.ok && tool_name == "sip_find_tools" {
+                if let Some(found) = output_for_llm.get("tools").and_then(Value::as_array) {
+                    let names: Vec<String> = found
+                        .iter()
+                        .filter_map(|t| t.get("name").and_then(Value::as_str))
+                        .map(str::to_string)
+                        .collect();
+                    for def in tool_definitions_for_names(&names) {
+                        if !active_native_tools.iter().any(|d| d.name == def.name) {
+                            active_native_tools.push(def);
+                        }
+                    }
+                }
+            }
+            if outcome.ok && tool_name == "sip_recommend_books" {
+                if let Some(cards_val) = output_for_llm.get("cards").cloned() {
+                    if let Ok(cards) =
+                        serde_json::from_value::<Vec<super::AssistantPickCard>>(cards_val)
+                    {
+                        for card in cards {
+                            if !tool_picks.iter().any(|c| c.id == card.id) && tool_picks.len() < 3 {
+                                tool_picks.push(card);
+                            }
+                        }
+                    }
+                }
+                if let Some(obj) = output_for_llm.as_object_mut() {
+                    obj.remove("cards");
+                }
+            }
+            if outcome.ok && tool_name == "sip_get_recommendations" {
+                if let Some(arr) = output_for_llm
+                    .get("items")
+                    .or_else(|| output_for_llm.get("picks"))
+                    .and_then(Value::as_array)
+                {
+                    for item in arr.iter().take(3) {
+                        let id = item.get("id").and_then(Value::as_str).unwrap_or("").trim();
+                        let title = item.get("title").and_then(Value::as_str).unwrap_or("").trim();
+                        if id.is_empty() || title.is_empty() {
+                            continue;
+                        }
+                        if tool_picks.iter().any(|c| c.id == id) || tool_picks.len() >= 3 {
+                            continue;
+                        }
+                        tool_picks.push(super::AssistantPickCard {
+                            id: id.to_string(),
+                            kind: item
+                                .get("kind")
+                                .and_then(Value::as_str)
+                                .unwrap_or("article")
+                                .to_string(),
+                            source_id: item
+                                .get("sourceId")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string(),
+                            source_name: item
+                                .get("sourceName")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string(),
+                            title: title.to_string(),
+                            title_zh: item
+                                .get("titleZh")
+                                .and_then(Value::as_str)
+                                .map(str::to_string),
+                            summary: item
+                                .get("summary")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string(),
+                            cover: item
+                                .get("cover")
+                                .and_then(Value::as_str)
+                                .map(str::to_string),
+                            url: item
+                                .get("url")
+                                .and_then(Value::as_str)
+                                .map(str::to_string),
+                            reason_tag: item
+                                .get("reasonTag")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string(),
+                            reason_detail: item
+                                .get("reasonDetail")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string(),
+                            ..Default::default()
+                        });
+                    }
+                }
+            }
             ledger.record_tool_output(&output_for_llm);
             annotate_tool_output_sip_links(&mut output_for_llm);
             let formatted = format_tool_output_for_llm(&tool_name, &output_for_llm);
             tool_results_text.push(format!("【工具 {tool_name} 返回结果】\n{formatted}"));
         }
 
+        let assistant_echo = if round_text.trim().is_empty() && !assistant_tool_echo.is_empty() {
+            assistant_tool_echo.join("\n")
+        } else {
+            round_text
+        };
         llm_msgs.push(llm::Message {
             role: "assistant".to_string(),
-            content: round_text,
+            content: assistant_echo,
         });
         let is_last_tool_round = round + 1 == MAX_TOOL_ROUNDS;
         let follow_up_instruction = if is_last_tool_round {
@@ -1155,6 +1271,11 @@ pub async fn ask_assistant(state: &Arc<SipState>, payload: &Value) -> Result<Val
     }
     if !studying {
         picks = dialogue::retain_cited_picks(&clean_answer, picks, max_picks);
+        for card in tool_picks {
+            if !picks.iter().any(|c| c.id == card.id) && picks.len() < 3 {
+                picks.push(card);
+            }
+        }
     }
     ledger.record_picks(&picks);
     let msg_refs = if studying {
@@ -1219,6 +1340,7 @@ pub async fn ask_assistant(state: &Arc<SipState>, payload: &Value) -> Result<Val
             picks,
             refs: msg_refs,
             executed_tools,
+            pending_actions,
             diff_parts,
         },
         study_turn.as_ref(),
@@ -1256,6 +1378,111 @@ pub async fn ask_assistant(state: &Arc<SipState>, payload: &Value) -> Result<Val
             "refreshSubscriptions": refresh_subscriptions,
             "refreshBooks": refresh_books,
             "refreshHighlights": refresh_highlights,
+        }
+    }))
+}
+
+/// Executes or cancels a previously persisted destructive `PendingToolAction`.
+/// Never trusts tool name or arguments from the client — always executes the stored record.
+pub async fn confirm_action(state: &Arc<SipState>, payload: &Value) -> Result<Value> {
+    let message_id = payload
+        .get("messageId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("缺少 messageId"))?;
+    let action_id = payload
+        .get("actionId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("缺少 actionId"))?;
+    let decision = payload
+        .get("decision")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if decision != "confirm" && decision != "cancel" {
+        return Err(anyhow!("无效的确认决策：{decision}"));
+    }
+
+    let activity = assistant_activity(&state.data_dir);
+    let stored_action = {
+        let _guard = activity.lock();
+        let mut messages = load_messages(&state.data_dir);
+        let msg = messages
+            .iter_mut()
+            .find(|m| m.id == message_id)
+            .ok_or_else(|| anyhow!("未找到对应消息"))?;
+        let action = msg
+            .pending_actions
+            .iter_mut()
+            .find(|a| a.id == action_id)
+            .ok_or_else(|| anyhow!("未找到待确认操作"))?;
+        if action.status != "pending" {
+            return Err(anyhow!("该操作已处理，无法重复执行"));
+        }
+        if decision == "cancel" {
+            action.status = "cancelled".to_string();
+            action.result_summary = Some("已取消".to_string());
+            let updated_action = action.clone();
+            save_messages(&state.data_dir, &messages)?;
+            let hydrated_msgs = refs::hydrate_messages_for_client(state, &messages);
+            return Ok(json!({
+                "ok": true,
+                "action": updated_action,
+                "messages": hydrated_msgs,
+                "effects": {
+                    "settingsPatch": Value::Null,
+                    "refreshSubscriptions": false,
+                    "refreshBooks": false,
+                    "refreshHighlights": false,
+                }
+            }));
+        }
+        action.clone()
+    };
+
+    let st_clone = Arc::clone(state);
+    let tool_name = stored_action.tool.clone();
+    let tool_args = stored_action.args.clone();
+    let outcome = tokio::task::spawn_blocking(move || {
+        execute_assistant_tool(&st_clone, &tool_name, &tool_args)
+    })
+    .await
+    .map_err(|e| anyhow!("执行确认操作失败：{e}"))?;
+
+    let _guard = activity.lock();
+    let mut messages = load_messages(&state.data_dir);
+    let msg = messages
+        .iter_mut()
+        .find(|m| m.id == message_id)
+        .ok_or_else(|| anyhow!("未找到对应消息"))?;
+    let action = msg
+        .pending_actions
+        .iter_mut()
+        .find(|a| a.id == action_id)
+        .ok_or_else(|| anyhow!("未找到待确认操作"))?;
+    action.status = if outcome.ok {
+        "confirmed".to_string()
+    } else {
+        "failed".to_string()
+    };
+    action.result_summary = Some(outcome.summary.clone());
+    let updated_action = action.clone();
+    save_messages(&state.data_dir, &messages)?;
+    let hydrated_msgs = refs::hydrate_messages_for_client(state, &messages);
+    let settings_patch_out = outcome.settings_patch.unwrap_or(Value::Null);
+
+    Ok(json!({
+        "ok": outcome.ok,
+        "action": updated_action,
+        "messages": hydrated_msgs,
+        "effects": {
+            "settingsPatch": settings_patch_out,
+            "refreshSubscriptions": outcome.refresh_subscriptions,
+            "refreshBooks": outcome.refresh_books,
+            "refreshHighlights": outcome.refresh_highlights,
         }
     }))
 }

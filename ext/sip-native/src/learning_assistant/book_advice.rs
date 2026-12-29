@@ -5,7 +5,7 @@
 use super::{AssistantPickCard, SipState, load_config, sessions};
 use anyhow::{Result, ensure};
 use serde_json::Value;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 static BOOKS: LazyLock<Vec<Value>> = LazyLock::new(|| {
     serde_json::from_str(include_str!("../../../../src/utils/gutenbergPicks.json"))
@@ -176,6 +176,220 @@ pub(super) fn fallback(lang: &str, empty: bool) -> &'static str {
         (_, true) => "当前范围内没有符合条件的版本。可以换用书名或作者再试。",
         (_, false) => "从本机书目中找到了以下作品。",
     }
+}
+
+fn book_score(hay: &str, tokens: &[String], full_q: &str) -> i32 {
+    if full_q.is_empty() {
+        return 1;
+    }
+    let mut score = 0;
+    if hay.contains(full_q) {
+        score += 12;
+    }
+    for tok in tokens {
+        if !tok.is_empty() && hay.contains(tok.as_str()) {
+            score += if tok.chars().count() >= 3 { 5 } else { 3 };
+        }
+    }
+    score
+}
+
+/// Read-only local book recommendation tool for the Learning Assistant & MCP.
+/// Searches local bookshelf, WeRead excerpts (when privacy allows), and bundled public-domain picks
+/// without sending private notes to external services or inventing book IDs.
+pub fn recommend_books_tool(state: &Arc<SipState>, args: &Value) -> Result<Value> {
+    let topic = args
+        .get("topic")
+        .or_else(|| args.get("query"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let scope = args
+        .get("scope")
+        .and_then(Value::as_str)
+        .unwrap_or("all")
+        .trim()
+        .to_ascii_lowercase();
+    let lang = args
+        .get("lang")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let count = args
+        .get("count")
+        .and_then(Value::as_u64)
+        .unwrap_or(1)
+        .clamp(1, 3) as usize;
+    let ready_only = args.get("ready_only").and_then(Value::as_bool).unwrap_or(false);
+    let private_req = args.get("private").and_then(Value::as_bool).unwrap_or(false);
+
+    let session = sessions::read(&state.data_dir)?.active;
+    let config = load_config(&state.data_dir);
+    let allow_personal = config.learning_history_enabled
+        && !config.private_sessions.contains(&session)
+        && !private_req;
+
+    let q_lower = topic.to_lowercase();
+    let tokens: Vec<String> = q_lower
+        .split(|c: char| !c.is_alphanumeric() && !('\u{4e00}'..='\u{9fff}').contains(&c))
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+
+    let mut ranked: Vec<(i32, AssistantPickCard)> = Vec::new();
+
+    if allow_personal && scope != "public" {
+        if let Ok(books) = state.book_db.lock().list_books() {
+            for b in books {
+                let cloud = b.sync_status == "cloud_only";
+                if !cloud && !std::path::Path::new(&b.file_path).is_file() {
+                    continue;
+                }
+                if ready_only && (cloud || b.status == "finished") {
+                    continue;
+                }
+                if !lang.is_empty() && !b.language.to_lowercase().starts_with(&lang) {
+                    continue;
+                }
+                let hay = format!("{} {} {} {}", b.title, b.author, b.tags, b.description).to_lowercase();
+                let mut sc = book_score(&hay, &tokens, &q_lower);
+                if !q_lower.is_empty() && sc == 0 {
+                    continue;
+                }
+                if !cloud {
+                    sc += 2;
+                }
+                if b.progress_fraction > 0.0 && b.status != "finished" {
+                    sc += 1;
+                }
+                ranked.push((
+                    sc,
+                    AssistantPickCard {
+                        id: b.id,
+                        kind: "book".into(),
+                        source_id: if cloud { "cloud" } else { "local" }.into(),
+                        source_name: b.author,
+                        title: b.title,
+                        progress: b.progress_fraction,
+                        reason_code: Some("book_advice".into()),
+                        ..Default::default()
+                    },
+                ));
+            }
+        }
+        if !ready_only && scope != "local" {
+            if let Ok(weread) = crate::weread_sync::list_weread_books(state) {
+                for b in weread {
+                    let hay = format!("{} {}", b.title, b.author).to_lowercase();
+                    let sc = book_score(&hay, &tokens, &q_lower);
+                    if !q_lower.is_empty() && sc == 0 {
+                        continue;
+                    }
+                    ranked.push((
+                        sc,
+                        AssistantPickCard {
+                            id: format!("excerpt:{}", b.book_id),
+                            kind: "book".into(),
+                            source_id: "excerpt".into(),
+                            source_name: b.author,
+                            title: b.title,
+                            is_external: true,
+                            action_kind: Some("discover_book".into()),
+                            reason_code: Some("book_advice".into()),
+                            ..Default::default()
+                        },
+                    ));
+                }
+            }
+        }
+    }
+
+    if !ready_only && scope != "local" {
+        for book in BOOKS.iter() {
+            let id = book["id"].as_str().unwrap_or_default();
+            if id.is_empty() {
+                continue;
+            }
+            let title = book["title"].as_str().unwrap_or_default();
+            let title_zh = book["alias"].as_str().filter(|v| !v.is_empty());
+            let author = book["author"].as_str().unwrap_or_default();
+            let intro = book["intro"].as_str().unwrap_or_default();
+            let b_lang = book["language"].as_str().unwrap_or("en").to_lowercase();
+            if !lang.is_empty() && !b_lang.starts_with(&lang) {
+                continue;
+            }
+            let hay = format!(
+                "{} {} {} {}",
+                title,
+                title_zh.unwrap_or(""),
+                author,
+                intro
+            )
+            .to_lowercase();
+            let sc = book_score(&hay, &tokens, &q_lower);
+            if !q_lower.is_empty() && sc == 0 {
+                continue;
+            }
+            ranked.push((
+                sc,
+                AssistantPickCard {
+                    id: format!("gutenberg:{id}"),
+                    kind: "book".into(),
+                    source_id: "public".into(),
+                    source_name: author.to_string(),
+                    title: title.to_string(),
+                    title_zh: title_zh.map(String::from),
+                    summary: intro.to_string(),
+                    is_external: true,
+                    action_kind: Some("discover_book".into()),
+                    reason_code: Some("book_advice".into()),
+                    ..Default::default()
+                },
+            ));
+        }
+    }
+
+    ranked.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut cards: Vec<AssistantPickCard> = Vec::new();
+    for (_, card) in ranked {
+        if !cards.iter().any(|c| c.id == card.id) {
+            cards.push(card);
+        }
+        if cards.len() >= count {
+            break;
+        }
+    }
+
+    let books_meta: Vec<Value> = cards
+        .iter()
+        .map(|c| {
+            let sip_link = if c.is_external {
+                format!(
+                    "sip://preview/book?title={}",
+                    super::encode_query_value(c.title_zh.as_deref().unwrap_or(&c.title))
+                )
+            } else {
+                super::sip_open_link("book", &c.id)
+            };
+            serde_json::json!({
+                "id": c.id,
+                "title": c.title,
+                "titleZh": c.title_zh,
+                "author": c.source_name,
+                "sourceId": c.source_id,
+                "sipLink": sip_link,
+            })
+        })
+        .collect();
+
+    Ok(serde_json::json!({
+        "count": cards.len(),
+        "topic": topic,
+        "scope": scope,
+        "books": books_meta,
+        "cards": cards,
+    }))
 }
 
 #[cfg(test)]

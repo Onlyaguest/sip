@@ -92,6 +92,7 @@ fn recall_finds_paraphrases_and_persists_exact_source() -> Result<()> {
             picks: vec![],
             refs: vec![],
             executed_tools: vec![],
+            pending_actions: vec![],
             diff_parts: vec![],
         },
         None,
