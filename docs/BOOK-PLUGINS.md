@@ -85,7 +85,8 @@ OPDS 1.2 是电子书阅读器通用的开放目录标准（Atom XML）。打开
 ### `runtime`
 
 - `binaryName`：可执行文件名（不允许包含 `/`、`\` 或 `..`）。
-- `detectInPath`：为 `true` 时，预检阶段会先检查本机 `PATH` 是否已安装该命令并允许直接复用。
+- `detectInPath`：为 `true` 时，预检阶段会先检查本机是否已安装该命令并允许直接复用。macOS 从访达或 Dock 启动的应用只继承系统 `PATH`，因此 Sip 在 `PATH` 之后还会查找 `~/.local/bin`、`~/bin`、`~/.cargo/bin`、`~/go/bin`、`/opt/homebrew/bin` 和 `/usr/local/bin`。
+- 用命令行或 MCP 安装、停用插件后，「发现好书」下一次检索即会读取新的插件列表，无需重启。
 - `githubRelease`（可选）：
   - `repo`：`owner/repo` 格式。
   - `tag`：`"latest"` 或指定 tag。

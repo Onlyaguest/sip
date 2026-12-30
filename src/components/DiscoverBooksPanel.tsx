@@ -477,7 +477,8 @@ export function DiscoverBooksPanel(p:{origin?:Volume}={}) {
     aiGutenberg.set([]);
     extraNames.set([]);
     aiBusy.set(false);
-    if (!bookPluginsLoaded()) await reloadBookPlugins();
+    // 每次检索重读插件列表：命令行或 MCP 装好、停用的插件无需重启即可生效。
+    await reloadBookPlugins();
     if (ver !== extSearchVersion || sharedQuery().trim() !== q) return;
     const enabledPlugins = onlyCatalogs ? [] : bookPlugins().filter((p) => p.enabled);
     // 已保存的古腾堡预设复用同屏的本地结果，保留用户配置。
